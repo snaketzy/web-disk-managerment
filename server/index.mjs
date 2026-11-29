@@ -1,14 +1,26 @@
-import 'dotenv/config'
+import dotenv from 'dotenv'
 import express from 'express'
 import multer from 'multer'
+import { Client as SshClient } from 'ssh2'
 import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.resolve(__dirname, '..')
+
+// 按环境加载变量：先加载 .env.<NODE_ENV>（若存在，优先级更高），再用 .env 兜底。
+// dotenv 不覆盖已存在的变量，因此 .env.<NODE_ENV> 会优先于 .env。
+// 开发（development）默认连本地 OpenList，生产（production）默认连线上 OpenList。
+const NODE_ENV = process.env.NODE_ENV || 'development'
+const isProd = NODE_ENV === 'production'
+dotenv.config({ path: path.join(ROOT, `.env.${NODE_ENV}`) })
+dotenv.config({ path: path.join(ROOT, '.env') })
+
 const PORT = Number(process.env.PORT || 3001)
-const OPENLIST_URL = (process.env.OPENLIST_URL || 'http://127.0.0.1:5244').replace(/\/+$/, '')
+const DEFAULT_OPENLIST_URL = isProd ? 'https://openlist.laybackzzz.com' : 'http://127.0.0.1:5244'
+const OPENLIST_URL = (process.env.OPENLIST_URL || DEFAULT_OPENLIST_URL).replace(/\/+$/, '')
 const TOKEN = (process.env.OPENLIST_TOKEN || '').trim()
 
 const app = express()
@@ -446,18 +458,23 @@ async function runRemoteReuse(job, { srcPath, dstMount, dstDir }) {
   if (item.is_dir) throw new Error('暂不支持目录秒传，请选择单个文件')
 
   const size = item.size
+  job.totalBytes = size
   let md5 = item.hash_info?.md5 || item.hashinfo?.md5 || ''
   if (!md5) {
+    job.phase = 'md5'
     job.message = '读取源文件计算 MD5…'
     md5 = await md5OfRemoteFile(srcPath, (read) => {
+      job.readBytes = read
       job.progress = size ? Math.min(0.99, read / size) : 0
     })
   }
+  job.phase = 'submit'
   job.message = '提交 123 秒传…'
   const out = await reuseToPan123({ dstMount, dstDir, filename: name, size, md5 })
   job.result = out
   job.progress = 1
   job.state = 'done'
+  job.phase = 'done'
   job.message = out.reuse ? '秒传成功' : out.message
 }
 
@@ -465,7 +482,7 @@ app.post('/api/reuse/remote', async (req, res) => {
   const { srcPath, dstMount, dstDir } = req.body || {}
   if (!srcPath || !dstMount) return fail(res, new Error('参数不完整'), 400)
   const jobId = crypto.randomUUID()
-  const job = { state: 'running', progress: 0, message: '准备中…', result: null }
+  const job = { state: 'running', phase: 'prepare', progress: 0, message: '准备中…', result: null, readBytes: 0, totalBytes: 0 }
   reuseJobs.set(jobId, job)
   runRemoteReuse(job, { srcPath, dstMount, dstDir: dstDir || '/' }).catch((e) => {
     job.state = 'error'
@@ -553,6 +570,339 @@ app.get('/api/pan123/direct-link', async (req, res) => {
   }
 })
 
+// ---- SFTP 挂载：SSH 到源服务器跑 md5sum ------------------------------------
+// 场景：feralhosting 等远端服务器的文件通过 OpenList 的 SFTP 驱动挂载。
+// 计算 MD5 时不必把整个文件经 OpenList 下载回来（几十 GB 会极慢），
+// 直接用挂载里保存的凭据 SSH 登录源服务器执行 `md5sum`，秒出结果。
+
+// 找到路径所属的 SFTP 挂载，并解析出连接参数（取匹配到的最长挂载路径）
+async function sftpCredsForPath(filePath) {
+  const { json } = await olGetJson('/api/admin/storage/list')
+  const records = (json.data?.content || []).filter(
+    (s) => s.driver === 'SFTP' && typeof s.mount_path === 'string' && s.mount_path.startsWith('/'),
+  )
+  const norm = (p) => String(p).replace(/\/+$/, '') || '/'
+  const rec = records
+    .filter((s) => {
+      const m = norm(s.mount_path)
+      return filePath === m || (m !== '/' && filePath.startsWith(m + '/'))
+    })
+    .sort((a, b) => norm(b.mount_path).length - norm(a.mount_path).length)[0]
+  if (!rec) throw new Error('该路径不在任何 SFTP 挂载下')
+
+  let addition = {}
+  try {
+    addition = JSON.parse(rec.addition || '{}')
+  } catch {
+    /* ignore */
+  }
+  const { address, username, password, private_key, passphrase, root_folder_path } = addition
+  if (!address) throw new Error('该 SFTP 挂载缺少 address（应形如 host:port）')
+  if (!username) throw new Error('该 SFTP 挂载缺少 username')
+  if (!password && !private_key) throw new Error('该 SFTP 挂载缺少 password 或 private_key')
+
+  const [host, portStr] = String(address).split(':')
+  const port = Number(portStr) || 22
+
+  // 挂载内相对路径：如 filePath=/feral/a/b.mkv, mount=/feral -> rel=/a/b.mkv
+  const rel = String(filePath).slice(norm(rec.mount_path).length)
+  const root = String(root_folder_path || '').replace(/\/+$/, '')
+  const remotePath = root ? root + (rel.startsWith('/') ? rel : '/' + rel) : rel || '/'
+
+  return { mount: rec.mount_path, host, port, username, password, privateKey: private_key, passphrase, remotePath }
+}
+
+// 通过 SSH 执行 `md5sum -- '<文件>'`，返回 32 位十六进制 MD5。
+// 缓存策略：若旁支 `.md5` 文件存在且其 mtime >= 源文件 mtime，直接读取缓存；否则计算并写回 .md5。
+function sshRunMd5({ host, port, username, password, privateKey, passphrase, remotePath }) {
+  return new Promise((resolve, reject) => {
+    const conn = new SshClient()
+    const quoted = `'${String(remotePath).replace(/'/g, `'\\''`)}'`
+    const md5File = `${remotePath}.md5`
+    const quotedMd5 = `'${md5File.replace(/'/g, `'\\''`)}'`
+    // 先查缓存：.md5 存在且比源文件新 -> 直接读
+    const probe = `if [ -f ${quotedMd5} ] && [ ${quotedMd5} -nt ${quoted} ]; then cat ${quotedMd5}; exit 0; fi; echo __NEED_HASH__`
+    let out = ''
+    let err = ''
+    let settled = false
+    const finish = (fn, arg) => {
+      if (settled) return
+      settled = true
+      try {
+        conn.end()
+      } catch {
+        /* ignore */
+      }
+      fn(arg)
+    }
+
+    const execMd5 = () => {
+      out = ''
+      err = ''
+      conn.exec(`md5sum -- ${quoted} | awk '{print $1}' | tee ${quotedMd5}`, (e, stream) => {
+        if (e) return finish(reject, e)
+        stream.on('data', (d) => {
+          out += d.toString()
+        })
+        stream.stderr.on('data', (d) => {
+          err += d.toString()
+        })
+        stream.on('close', (code) => {
+          if (code !== 0) return finish(reject, new Error(err.trim() || `md5sum 退出码 ${code}`))
+          const md5 = (out.match(/[0-9a-f]{32}/i) || [])[0]
+          if (!md5) return finish(reject, new Error('md5sum 未返回结果，请确认文件存在'))
+          finish(resolve, md5.toLowerCase())
+        })
+      })
+    }
+
+    conn.on('ready', () => {
+      conn.exec(probe, (e, stream) => {
+        if (e) return finish(reject, e)
+        stream.on('data', (d) => {
+          out += d.toString()
+        })
+        stream.stderr.on('data', (d) => {
+          err += d.toString()
+        })
+        stream.on('close', (code) => {
+          if (code !== 0) return finish(reject, new Error(err.trim() || `probe 退出码 ${code}`))
+          const md5 = (out.match(/[0-9a-f]{32}/i) || [])[0]
+          if (md5) return finish(resolve, md5.toLowerCase())
+          // 未命中缓存，执行计算
+          execMd5()
+        })
+      })
+    })
+    conn.on('error', (e) => finish(reject, e))
+    conn.connect({
+      host,
+      port,
+      username,
+      password: password || undefined,
+      privateKey: privateKey || undefined,
+      passphrase: passphrase || undefined,
+      readyTimeout: 20000,
+    })
+  })
+}
+
+app.post('/api/sftp/md5', async (req, res) => {
+  const srcPath = String(req.body?.srcPath || '')
+  if (!srcPath) return fail(res, new Error('srcPath required'), 400)
+  try {
+    const cred = await sftpCredsForPath(srcPath)
+    const md5 = await sshRunMd5(cred)
+    res.json({ code: 200, message: 'success', data: { md5, path: cred.remotePath } })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
+// ---- SFTP 挂载：后台定期扫描视频文件并计算 MD5（写入旁支 .md5 缓存） ------------
+// 扫描范围：每个 SFTP 挂载的 root_folder_path 下，直接子目录里的 .mkv/.mp4（maxdepth 2）。
+// 缓存：源文件旁支 `xxx.mkv.md5`，仅当 .md5 不存在或旧于源文件时才重算。
+// 并发：单线程串行（避免拖慢 feral 的下载/做种）。
+
+const scanState = {
+  running: false,
+  lastStart: null,
+  lastFinish: null,
+  total: 0,
+  done: 0,
+  skipped: 0,
+  current: null,
+  errors: [],
+  recent: [], // 最近完成的 { name, md5, size }
+}
+
+// 列出某 SFTP 挂载下需要计算 MD5 的视频文件（已有有效 .md5 缓存的跳过）
+function sshListTodoVideos({ host, port, username, password, privateKey, passphrase, root }) {
+  return new Promise((resolve, reject) => {
+    const conn = new SshClient()
+    const quotedRoot = `'${String(root).replace(/'/g, `'\\''`)}'`
+    // find: maxdepth 2 = 根目录下的电影文件夹里的视频文件
+    // 仅保留：.md5 不存在 或 .md5 旧于源文件
+    const cmd = `find ${quotedRoot} -maxdepth 2 -type f \\( -iname '*.mkv' -o -iname '*.mp4' \\) -print | while IFS= read -r f; do m="$f.md5"; if [ ! -f "$m" ] || [ "$f" -nt "$m" ]; then printf '%s\\n' "$f"; fi; done`
+    let out = ''
+    let err = ''
+    let settled = false
+    const finish = (fn, arg) => {
+      if (settled) return
+      settled = true
+      try {
+        conn.end()
+      } catch {
+        /* ignore */
+      }
+      fn(arg)
+    }
+    conn.on('ready', () => {
+      conn.exec(cmd, (e, stream) => {
+        if (e) return finish(reject, e)
+        stream.on('data', (d) => {
+          out += d.toString()
+        })
+        stream.stderr.on('data', (d) => {
+          err += d.toString()
+        })
+        stream.on('close', (code) => {
+          if (code !== 0 && code !== null) return finish(reject, new Error(err.trim() || `find 退出码 ${code}`))
+          const list = out.split('\n').map((s) => s.trim()).filter(Boolean)
+          finish(resolve, list)
+        })
+      })
+    })
+    conn.on('error', (e) => finish(reject, e))
+    conn.connect({
+      host,
+      port,
+      username,
+      password: password || undefined,
+      privateKey: privateKey || undefined,
+      passphrase: passphrase || undefined,
+      readyTimeout: 20000,
+    })
+  })
+}
+
+// 在同一个 SSH 连接上串行计算多个文件的 MD5 并写入旁支 .md5
+function sshHashMany({ host, port, username, password, privateKey, passphrase }, files, onProgress) {
+  return new Promise((resolve, reject) => {
+    const conn = new SshClient()
+    let settled = false
+    const finish = (fn, arg) => {
+      if (settled) return
+      settled = true
+      try {
+        conn.end()
+      } catch {
+        /* ignore */
+      }
+      fn(arg)
+    }
+
+    const runNext = (i) => {
+      if (i >= files.length) return finish(resolve)
+      const f = files[i]
+      const quoted = `'${String(f).replace(/'/g, `'\\''`)}'`
+      const quotedMd5 = `'${String(f + '.md5').replace(/'/g, `'\\''`)}'`
+      onProgress?.({ type: 'start', index: i, total: files.length, file: f })
+      conn.exec(`md5sum -- ${quoted} | awk '{print $1}' | tee ${quotedMd5}`, (e, stream) => {
+        if (e) {
+          onProgress?.({ type: 'error', index: i, file: f, error: e.message })
+          return runNext(i + 1)
+        }
+        let out = ''
+        let err = ''
+        stream.on('data', (d) => {
+          out += d.toString()
+        })
+        stream.stderr.on('data', (d) => {
+          err += d.toString()
+        })
+        stream.on('close', (code) => {
+          const md5 = (out.match(/[0-9a-f]{32}/i) || [])[0]
+          if (code !== 0 || !md5) {
+            onProgress?.({ type: 'error', index: i, file: f, error: err.trim() || `md5sum 退出码 ${code}` })
+          } else {
+            onProgress?.({ type: 'done', index: i, file: f, md5: md5.toLowerCase() })
+          }
+          runNext(i + 1)
+        })
+      })
+    }
+
+    conn.on('ready', () => runNext(0))
+    conn.on('error', (e) => finish(reject, e))
+    conn.connect({
+      host,
+      port,
+      username,
+      password: password || undefined,
+      privateKey: privateKey || undefined,
+      passphrase: passphrase || undefined,
+      readyTimeout: 20000,
+    })
+  })
+}
+
+async function runMd5Scan() {
+  if (scanState.running) return
+  scanState.running = true
+  scanState.lastStart = new Date().toISOString()
+  scanState.total = 0
+  scanState.done = 0
+  scanState.skipped = 0
+  scanState.current = null
+  scanState.errors = []
+  scanState.recent = []
+
+  try {
+    const { json } = await olGetJson('/api/admin/storage/list')
+    const sftpMounts = (json.data?.content || []).filter(
+      (s) => s.driver === 'SFTP' && s.status === 'work',
+    )
+    for (const rec of sftpMounts) {
+      let addition = {}
+      try {
+        addition = JSON.parse(rec.addition || '{}')
+      } catch {
+        continue
+      }
+      const { address, username, password, private_key, passphrase, root_folder_path } = addition
+      if (!address || !username || (!password && !private_key) || !root_folder_path) continue
+      const [host, portStr] = String(address).split(':')
+      const port = Number(portStr) || 22
+      const root = String(root_folder_path).replace(/\/+$/, '') || '/'
+      const cred = { host, port, username, password, privateKey: private_key, passphrase }
+
+      const todos = await sshListTodoVideos({ ...cred, root })
+      scanState.total += todos.length
+      if (todos.length === 0) continue
+
+      await sshHashMany(cred, todos, (ev) => {
+        if (ev.type === 'start') {
+          scanState.current = ev.file
+        } else if (ev.type === 'done') {
+          scanState.done++
+          scanState.current = null
+          scanState.recent.unshift({ name: ev.file, md5: ev.md5 })
+          if (scanState.recent.length > 20) scanState.recent.pop()
+        } else if (ev.type === 'error') {
+          scanState.done++
+          scanState.current = null
+          scanState.errors.push({ file: ev.file, error: ev.error })
+        }
+      })
+    }
+  } catch (e) {
+    scanState.errors.push({ file: '(scan)', error: e.message })
+  } finally {
+    scanState.running = false
+    scanState.lastFinish = new Date().toISOString()
+  }
+}
+
+// 启动后 10 秒跑一次，之后每 30 分钟增量扫描
+const SCAN_INTERVAL_MS = 30 * 60 * 1000
+setTimeout(() => void runMd5Scan(), 10000)
+setInterval(() => void runMd5Scan(), SCAN_INTERVAL_MS)
+
+// 查询扫描状态
+app.get('/api/sftp/md5/scan', (_req, res) => {
+  res.json({ code: 200, message: 'success', data: scanState })
+})
+
+// 手动触发扫描
+app.post('/api/sftp/md5/scan', async (_req, res) => {
+  if (scanState.running) {
+    return res.json({ code: 200, message: '扫描已在进行中', data: scanState })
+  }
+  res.json({ code: 200, message: '已触发扫描', data: scanState })
+  void runMd5Scan()
+})
+
 // ---- 生产环境托管前端静态资源 --------------------------------------------
 
 const distDir = path.resolve(__dirname, '../dist')
@@ -563,5 +913,5 @@ if (fs.existsSync(distDir)) {
 
 app.listen(PORT, () => {
   console.log(`[web-disk-managerment] server on http://127.0.0.1:${PORT}`)
-  console.log(`[web-disk-managerment] OpenList -> ${OPENLIST_URL} (token: ${TOKEN ? 'set' : 'empty'})`)
+  console.log(`[web-disk-managerment] env=${NODE_ENV} OpenList -> ${OPENLIST_URL} (token: ${TOKEN ? 'set' : 'empty'})`)
 })

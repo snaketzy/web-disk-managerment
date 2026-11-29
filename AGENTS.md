@@ -63,3 +63,8 @@
 | OpenList 直连入口 | 阿里云 `139.196.121.33:8080` → 5244 |
 | 主要 VPS | Vultr `45.32.56.92`（宝塔）；阿里云 `139.196.121.33` |
 | 环境变量 | `OPENLIST_URL`、`OPENLIST_TOKEN`、`PORT=3001` |
+
+## 项目资产（docs/）
+
+- [docs/emby-strm-123-direct-link.md](docs/emby-strm-123-direct-link.md)：Emby + strm + 123 云盘直链 + COS 集成方案（讨论结论归档）。涵盖 strm 本质、链路可行性、直链安全防护与流量代价、接口间接层模式、IP 白名单纠正、与 `server/index.mjs` 现有能力的衔接及待办。
+

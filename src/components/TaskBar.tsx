@@ -43,6 +43,7 @@ export default function TaskBar() {
   const [expanded, setExpanded] = useState(false)
   const [showDone, setShowDone] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [cancelling, setCancelling] = useState(false)
   const [now, setNow] = useState(() => Date.now())
 
   // 复制/移动是 OpenList 的异步任务，这里轮询未完成列表拿进度
@@ -106,6 +107,30 @@ export default function TaskBar() {
     if ('error' in res || res.data?.code !== 200) setError('重试失败')
   }
 
+  const cancelAll = async () => {
+    if (cancelling) return
+    const targets = rows.filter((r) => CANCELABLE_STATES.includes(r.state))
+    if (!targets.length) return
+    setError(null)
+    setCancelling(true)
+    // 任务可能有上千项，逐批取消，避免一次性发起大量请求把页面卡死
+    const CONCURRENCY = 6
+    let cursor = 0
+    let failed = false
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const row = targets[cursor++]
+        const res = await cancelTask({ kind: row.kind, tid: row.id })
+        if ('error' in res || res.data?.code !== 200) failed = true
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker())
+    )
+    setCancelling(false)
+    if (failed) setError('部分任务取消失败')
+  }
+
   return (
     <div className="taskbar">
       <div className="taskbar-head">
@@ -133,6 +158,11 @@ export default function TaskBar() {
         {!rows.length && (
           <button className="ico" onClick={() => setShowDone(false)}>
             关闭
+          </button>
+        )}
+        {rows.some((r) => CANCELABLE_STATES.includes(r.state)) && (
+          <button className="ico" disabled={cancelling} onClick={() => void cancelAll()}>
+            {cancelling ? '取消中…' : '取消全部任务'}
           </button>
         )}
         <button className="ico" onClick={() => setExpanded((v) => !v)}>

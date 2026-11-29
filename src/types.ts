@@ -43,8 +43,14 @@ export interface OpResult {
 /** 123 秒传（远程源文件）的后台任务状态 */
 export interface ReuseJob {
   state: 'running' | 'done' | 'error'
+  /** 当前阶段：准备 / 读取源文件算 MD5 / 提交 123 / 结束 */
+  phase?: 'prepare' | 'md5' | 'submit' | 'done'
   progress: number
   message: string
+  /** 已读取字节（「读取源文件算 MD5」阶段用） */
+  readBytes?: number
+  /** 源文件总字节 */
+  totalBytes?: number
   result: { reuse: boolean; fileId?: number; message?: string } | null
 }
 

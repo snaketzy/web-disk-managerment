@@ -3,6 +3,7 @@ import type { MouseEvent as ReactMouseEvent } from 'react'
 import { useAppDispatch, useAppSelector } from '../app/hooks'
 import { navigate, select, setActive, setStorage, toggleHidden } from '../features/panels/panelsSlice'
 import {
+  api,
   useAdminStoragesQuery,
   useCopyMutation,
   useGetStoragesQuery,
@@ -12,13 +13,12 @@ import {
   useMkdirMutation,
   useMoveMutation,
   useNewFileMutation,
-  usePutFileMutation,
   useRemoveMutation,
   useRenameMutation,
   useReuseLocalMutation,
-  useStartRemoteReuseMutation,
+  useSftpMd5Mutation,
 } from '../features/fs/api'
-import type { FsItem, ReuseJob, Side } from '../types'
+import type { FsItem, Side } from '../types'
 import { usePrompt } from '../ui/PromptDialog'
 import { joinPath, parentPath, relativeSegments, storageRootOf } from '../utils/path'
 import { md5File } from '../utils/md5'
@@ -38,7 +38,75 @@ function fmtSize(bytes: number): string {
   return `${value.toFixed(unit === 0 ? 0 : value < 10 ? 1 : 0)} ${SIZE_UNITS[unit]}`
 }
 
+// 速率格式化：字节/秒 -> MB/s
+function fmtSpeed(bps: number): string {
+  if (!bps || bps < 0) return '0 MB/s'
+  const mb = bps / (1024 * 1024)
+  return `${mb < 10 ? mb.toFixed(2) : mb.toFixed(1)} MB/s`
+}
+
 const fmtTime = (s: string) => (s ? s.replace('T', ' ').slice(0, 16) : '')
+
+// ---- 上传（带真实进度） ---------------------------------------------------
+
+interface UpTask {
+  file: File
+  dir: string // 远端目标目录
+  rel: string // 展示用的相对路径
+}
+
+interface UploadState {
+  totalBytes: number // 本批次总字节
+  sentBytes: number // 本批次已传字节（含当前文件）
+  fileIndex: number // 当前第几个（1 起）
+  fileCount: number
+  currentName: string
+  currentLoaded: number
+  currentTotal: number
+  speed: number // 实时速率（字节/秒）
+  finished: boolean
+  cancelled: boolean
+}
+
+// 用 XHR 上传单个文件（fetch 无法获取上传进度），实时上报已传字节
+function xhrUpload(
+  task: UpTask,
+  onProgress: (loaded: number, total: number) => void,
+  holder: { current: XMLHttpRequest | null },
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData()
+    form.append('dir', task.dir)
+    form.append('name', task.file.name)
+    form.append('file', task.file)
+    const xhr = new XMLHttpRequest()
+    holder.current = xhr
+    xhr.open('POST', '/api/fs/upload')
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(e.loaded, e.total)
+    }
+    xhr.onload = () => {
+      holder.current = null
+      let json: { code?: number; message?: string } | null = null
+      try {
+        json = JSON.parse(xhr.responseText)
+      } catch {
+        /* 非 JSON 响应 */
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && json?.code === 200) resolve()
+      else reject(new Error(json?.message || `HTTP ${xhr.status}`))
+    }
+    xhr.onerror = () => {
+      holder.current = null
+      reject(new Error('网络错误'))
+    }
+    xhr.onabort = () => {
+      holder.current = null
+      reject(new DOMException('aborted', 'AbortError'))
+    }
+    xhr.send(form)
+  })
+}
 
 export default function Panel({ side }: { side: Side }) {
   const dispatch = useAppDispatch()
@@ -76,6 +144,12 @@ export default function Panel({ side }: { side: Side }) {
     ? `当前挂载「${panel.storage}」不是 123 开放平台（${selfDriver}），无法生成直链`
     : null
 
+  // 计算 MD5 只对「SFTP」驱动有效：后端 SSH 到源服务器跑 md5sum，文件不下载
+  const md5Blocked = !!panel.storage && !!selfDriver && selfDriver !== 'SFTP'
+  const md5Title = md5Blocked
+    ? `当前挂载「${panel.storage}」不是 SFTP（${selfDriver}），无法 SSH 计算 MD5`
+    : null
+
   const listQuery = useListFilesQuery({ path: panel.path || '/' }, { skip: !panel.storage })
   const items = useMemo(() => {
     const content = listQuery.data?.data?.content ?? []
@@ -90,19 +164,25 @@ export default function Panel({ side }: { side: Side }) {
   const [copy] = useCopyMutation()
   const [move] = useMoveMutation()
   const [newFile] = useNewFileMutation()
-  const [putFile] = usePutFileMutation()
   const [fetchFile] = useLazyGetFileQuery()
   const [reuseLocal] = useReuseLocalMutation()
-  const [startRemoteReuse] = useStartRemoteReuseMutation()
   const [fetchDirectLink] = useLazyGenerateDirectLinkQuery()
+  const [sftpMd5] = useSftpMd5Mutation()
 
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const dirInputRef = useRef<HTMLInputElement>(null)
   const reuseLocalRef = useRef<HTMLInputElement>(null)
+  const [uploadState, setUploadState] = useState<UploadState | null>(null)
+  const cancelRef = useRef(false)
+  const xhrRef = useRef<XMLHttpRequest | null>(null)
+  const lastPaintRef = useRef(0)
+  const speedRef = useRef({ t: 0, bytes: 0, bps: 0 })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [reuseMsg, setReuseMsg] = useState<string | null>(null)
   const [reuseMdOpen, setReuseMdOpen] = useState(false)
   const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean } | null>(null)
+  const [md5Dialog, setMd5Dialog] = useState<{ name: string; md5: string; copied: boolean; size: number } | null>(null)
 
   const selectedSet = useMemo(() => new Set(panel.selected), [panel.selected])
   const selectedNames = panel.selected
@@ -146,6 +226,15 @@ export default function Panel({ side }: { side: Side }) {
     }
   }
 
+  const copyMd5 = async (md5: string) => {
+    try {
+      await navigator.clipboard.writeText(md5)
+      setMd5Dialog((d) => (d ? { ...d, copied: true } : d))
+    } catch {
+      setMd5Dialog((d) => (d ? { ...d, copied: false } : d))
+    }
+  }
+
   const doGenerateLink = async () => {
     if (!selectedFile || selectedFile.is_dir) return
     setError(null)
@@ -160,6 +249,34 @@ export default function Panel({ side }: { side: Side }) {
       void copyLink(url)
     } catch (e) {
       setError((e as { data?: { message?: string } })?.data?.message || '生成直链失败')
+    }
+  }
+
+  // 计算 MD5：仅对「SFTP」挂载的单个文件有效，后端 SSH 到源服务器跑 md5sum（不下载文件）
+  const doComputeMd5 = async () => {
+    if (!selectedFile || selectedFile.is_dir) return
+    setBusy(true)
+    setError(null)
+    setReuseMsg(`计算 MD5：${selectedFile.name}…`)
+    try {
+      const res = await sftpMd5(joinPath(panel.path, selectedFile.name)).unwrap()
+      const md5 = res?.data?.md5
+      if (!md5) {
+        setError('后端未返回 MD5，请先重启后端使新接口生效')
+        return
+      }
+      setMd5Dialog({ name: selectedFile.name, md5, copied: false, size: selectedFile.size })
+      try {
+        await navigator.clipboard.writeText(md5)
+        setMd5Dialog((d) => (d ? { ...d, copied: true } : d))
+      } catch {
+        /* 剪贴板不可用时忽略 */
+      }
+    } catch (e) {
+      setError((e as { data?: { message?: string } })?.data?.message || '计算 MD5 失败')
+    } finally {
+      setBusy(false)
+      setReuseMsg(null)
     }
   }
 
@@ -216,22 +333,122 @@ export default function Panel({ side }: { side: Side }) {
     if ('error' in res) setError(mode === 'copy' ? '复制失败' : '移动失败')
   }
 
+  // 统一上传执行：串行上传、实时上报进度、支持取消
+  const runUpload = async (tasks: UpTask[]) => {
+    if (!tasks.length) return
+    cancelRef.current = false
+    setError(null)
+    setBusy(true)
+    const totalBytes = tasks.reduce((a, t) => a + t.file.size, 0)
+    let doneBytes = 0
+    lastPaintRef.current = 0
+    speedRef.current = { t: 0, bytes: 0, bps: 0 }
+    setUploadState({
+      totalBytes,
+      sentBytes: 0,
+      fileIndex: 0,
+      fileCount: tasks.length,
+      currentName: '',
+      currentLoaded: 0,
+      currentTotal: 0,
+      speed: 0,
+      finished: false,
+      cancelled: false,
+    })
+    for (let i = 0; i < tasks.length; i++) {
+      if (cancelRef.current) break
+      const t = tasks[i]
+      setUploadState((p) =>
+        p && {
+          ...p,
+          fileIndex: i + 1,
+          currentName: t.rel,
+          currentLoaded: 0,
+          currentTotal: t.file.size,
+        },
+      )
+      try {
+        await xhrUpload(
+          t,
+          (loaded) => {
+            const now = Date.now()
+            if (loaded < t.file.size && now - lastPaintRef.current < 80) return
+            lastPaintRef.current = now
+            const sent = doneBytes + loaded
+            // 速率：基于相邻采样的 EMA 平滑，避免瞬时抖动
+            const sp = speedRef.current
+            if (sp.t) {
+              const dt = (now - sp.t) / 1000
+              const delta = sent - sp.bytes
+              if (dt > 0 && delta >= 0) {
+                const inst = delta / dt
+                sp.bps = sp.bps ? sp.bps * 0.7 + inst * 0.3 : inst
+              }
+            }
+            sp.t = now
+            sp.bytes = sent
+            setUploadState((p) => p && { ...p, currentLoaded: loaded, sentBytes: sent, speed: sp.bps })
+          },
+          xhrRef,
+        )
+      } catch (e) {
+        if (cancelRef.current) break
+        setError(`上传失败：${t.rel} — ${(e as Error).message}`)
+        break
+      }
+      doneBytes += t.file.size
+      setUploadState((p) => p && { ...p, sentBytes: doneBytes, currentLoaded: t.file.size })
+    }
+    dispatch(api.util.invalidateTags(['List']))
+    setBusy(false)
+    setUploadState((p) => p && { ...p, finished: true, cancelled: cancelRef.current })
+  }
+
+  const cancelUpload = () => {
+    cancelRef.current = true
+    xhrRef.current?.abort()
+  }
+
   const doUpload = async (files: FileList | File[]) => {
     const arr = Array.from(files)
     if (!arr.length || !panel.storage) return
-    setBusy(true)
+    await runUpload(arr.map((f) => ({ file: f, dir: panel.path, rel: f.name })))
+  }
+
+  // 上传整个目录：webkitdirectory 选择的文件带 webkitRelativePath，据此还原目录树
+  const doUploadDir = async (files: FileList) => {
+    const arr = Array.from(files)
+    if (!arr.length || !panel.storage) return
     setError(null)
-    try {
-      for (const file of arr) {
-        const res = await putFile({ dir: panel.path, file })
-        if ('error' in res) {
-          setError(`上传失败：${file.name}`)
-          break
-        }
+    const relOf = (f: File) =>
+      (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name
+    // 收集所有需要创建的目录，按层级从浅到深排序后逐个建（已存在的忽略）
+    const relDirs = new Set<string>()
+    for (const f of arr) {
+      const segs = relOf(f).split('/')
+      segs.pop()
+      let acc = ''
+      for (const s of segs) {
+        acc = acc ? `${acc}/${s}` : s
+        relDirs.add(acc)
       }
+    }
+    const ordered = [...relDirs].sort(
+      (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b, 'zh'),
+    )
+    setBusy(true)
+    try {
+      for (const rel of ordered) await mkdir({ path: joinPath(panel.path, rel) })
     } finally {
       setBusy(false)
     }
+    await runUpload(
+      arr.map((f) => {
+        const rel = relOf(f)
+        const dirRel = rel.split('/').slice(0, -1).join('/')
+        return { file: f, dir: dirRel ? joinPath(panel.path, dirRel) : panel.path, rel }
+      }),
+    )
   }
 
   const flashReuse = (msg: string) => {
@@ -298,54 +515,32 @@ export default function Panel({ side }: { side: Side }) {
     }
   }
 
-  // 面板内远程文件秒传：后端读源文件算 MD5，前端轮询进度
-  const doReuseSelected = async () => {
-    if (!selectedNames.length) return
+  // MD5 弹窗内「上传」：直接用已算出的 MD5 + 文件名 + 大小做 123 秒传到对侧面板
+  const doReuseFromDialog = async () => {
+    if (!md5Dialog) return
     if (!otherPanel.storage) {
       setError('对侧面板未选择存储')
       return
     }
-    const picked = items.filter((i) => selectedNames.includes(i.name) && !i.is_dir)
-    if (!picked.length) {
-      setError('请选择文件（秒传暂不支持目录）')
+    if (reuseBlocked) {
+      setError(reuseTitle || '对侧挂载不是 123 开放平台，无法秒传')
       return
     }
+    setMd5Dialog(null)
     setError(null)
+    setReuseMsg(`秒传 ${md5Dialog.name}…`)
     try {
-      for (const item of picked) {
-        setReuseMsg(`秒传 ${item.name}…`)
-        const started = await startRemoteReuse({
-          srcPath: joinPath(panel.path, item.name),
-          dstMount: '/' + otherPanel.storage,
-          dstDir: otherPanel.path,
-        })
-        const jobId = 'data' in started ? started.data?.data?.jobId : undefined
-        if (!jobId) {
-          setError(`${item.name}：启动秒传失败`)
-          continue
-        }
-        for (;;) {
-          await new Promise((r) => setTimeout(r, 1200))
-          const j = await fetch(`/api/reuse/remote/${jobId}`)
-            .then((r) => r.json())
-            .catch(() => null)
-          const job = j?.data as ReuseJob | undefined
-          if (!job) {
-            setError(`${item.name}：秒传状态获取失败`)
-            break
-          }
-          if (job.state === 'done') {
-            if (job.result?.reuse) flashReuse(`${item.name}：秒传成功`)
-            else setError(`${item.name}：${job.result?.message || '未命中'}`)
-            break
-          }
-          if (job.state === 'error') {
-            setError(`${item.name}：${job.message}`)
-            break
-          }
-          setReuseMsg(`秒传 ${item.name}… ${Math.round((job.progress || 0) * 100)}%`)
-        }
-      }
+      const res = await reuseLocal({
+        dstMount: '/' + otherPanel.storage,
+        dstDir: otherPanel.path,
+        filename: md5Dialog.name,
+        size: md5Dialog.size,
+        md5: md5Dialog.md5,
+      })
+      if ('error' in res)
+        setError((res.error as { data?: { message?: string } })?.data?.message || '秒传请求失败')
+      else if (res.data?.code === 200) flashReuse(`秒传成功：${md5Dialog.name}`)
+      else setError(res.data?.message || '秒传失败')
     } finally {
       setReuseMsg(null)
     }
@@ -485,6 +680,9 @@ export default function Panel({ side }: { side: Side }) {
         <button className="ico" title="上传文件" onClick={() => fileInputRef.current?.click()}>
           上传
         </button>
+        <button className="ico" title="上传整个目录（含子目录）" onClick={() => dirInputRef.current?.click()}>
+          上传目录
+        </button>
         <button
           className="ico"
           title={reuseTitle || '秒传本地文件到对侧 123（按 MD5 复用，不受 10GB 限制）'}
@@ -500,6 +698,14 @@ export default function Panel({ side }: { side: Side }) {
           onClick={() => void doGenerateLink()}
         >
           生成直链
+        </button>
+        <button
+          className="ico"
+          title={md5Title || 'SSH 到源服务器执行 md5sum 计算选中文件的 MD5（不下载文件，仅 SFTP 挂载可用）'}
+          disabled={!canGenLink || md5Blocked}
+          onClick={() => void doComputeMd5()}
+        >
+          计算MD5
         </button>
         <button className="ico" title="重命名 (F2)" disabled={selectedNames.length !== 1} onClick={() => void doRename()}>
           重命名
@@ -521,6 +727,17 @@ export default function Panel({ side }: { side: Side }) {
           style={{ display: 'none' }}
           onChange={(e) => {
             if (e.target.files) void doUpload(e.target.files)
+            e.target.value = ''
+          }}
+        />
+        <input
+          ref={dirInputRef}
+          type="file"
+          multiple
+          {...{ webkitdirectory: '', directory: '' }}
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            if (e.target.files) void doUploadDir(e.target.files)
             e.target.value = ''
           }}
         />
@@ -595,14 +812,6 @@ export default function Panel({ side }: { side: Side }) {
         </button>
         <button
           className="ico"
-          disabled={!selectedNames.length || !otherPanel.storage || reuseBlocked}
-          title={reuseTitle || '秒传到对侧 123（按 MD5 复用，不受 10GB 限制）'}
-          onClick={() => void doReuseSelected()}
-        >
-          秒传 →
-        </button>
-        <button
-          className="ico"
           disabled={!selectedNames.length || !otherPanel.storage}
           title="复制到对侧面板 (F5)"
           onClick={() => void transfer('copy')}
@@ -653,6 +862,114 @@ export default function Panel({ side }: { side: Side }) {
                 关闭
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {md5Dialog && (
+        <div className="modal-overlay" onMouseDown={() => setMd5Dialog(null)}>
+          <div className="modal modal-wide" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-title">文件 MD5</div>
+            <label className="modal-label">
+              {md5Dialog.name}
+              {md5Dialog.copied ? '（已复制到剪贴板）' : ''}
+            </label>
+            <div className="modal-input-row">
+              <input
+                className="modal-input"
+                readOnly
+                value={md5Dialog.md5}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <button className="btn btn-primary" onClick={() => void copyMd5(md5Dialog.md5)}>
+                复制
+              </button>
+            </div>
+            <div className="modal-hint">文件容量：{fmtSize(md5Dialog.size)}</div>
+            <div className="modal-hint">
+              该 MD5 由源服务器上的 md5sum 计算得到，可直接用于 123 秒传（对侧选中 123 挂载后点「上传」）。
+            </div>
+            <div className="modal-actions">
+              <button
+                className="btn btn-primary"
+                disabled={!otherPanel.storage || reuseBlocked}
+                title={reuseTitle || (otherPanel.storage ? '' : '对侧面板未选择存储')}
+                onClick={() => void doReuseFromDialog()}
+              >
+                上传
+              </button>
+              <button className="btn btn-primary" onClick={() => setMd5Dialog(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {uploadState && (
+        <div className="upload-panel">
+          <div className="upload-head">
+            <span className="upload-head-left">
+              <span className="upload-title">
+                {uploadState.finished
+                  ? uploadState.cancelled
+                    ? '已取消上传'
+                    : '上传完成'
+                  : uploadState.fileCount > 1
+                    ? `上传中 ${uploadState.fileIndex}/${uploadState.fileCount}`
+                    : '上传中'}
+              </span>
+              {!uploadState.finished && (
+                <span className="upload-speed">{fmtSpeed(uploadState.speed)}</span>
+              )}
+            </span>
+            {!uploadState.finished ? (
+              <button className="btn upload-cancel" onClick={cancelUpload}>
+                取消
+              </button>
+            ) : (
+              <button className="btn" onClick={() => setUploadState(null)}>
+                关闭
+              </button>
+            )}
+          </div>
+
+          <div className="upload-line">
+            <span className="upload-line-label">本批次</span>
+            <div className="upload-bar">
+              <i
+                style={{
+                  width: `${
+                    uploadState.totalBytes
+                      ? (uploadState.sentBytes / uploadState.totalBytes) * 100
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <span className="upload-line-meta">
+              {fmtSize(uploadState.sentBytes)} / {fmtSize(uploadState.totalBytes)}
+            </span>
+          </div>
+
+          <div className="upload-line">
+            <span className="upload-line-label">当前文件</span>
+            <div className="upload-bar">
+              <i
+                style={{
+                  width: `${
+                    uploadState.currentTotal
+                      ? (uploadState.currentLoaded / uploadState.currentTotal) * 100
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <span className="upload-line-meta">
+              {fmtSize(uploadState.currentLoaded)} / {fmtSize(uploadState.currentTotal)}
+            </span>
+          </div>
+
+          <div className="upload-name" title={uploadState.currentName}>
+            {uploadState.currentName}
           </div>
         </div>
       )}

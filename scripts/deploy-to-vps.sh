@@ -61,7 +61,11 @@ tar czf "$TARBALL" -C "$ROOT" dist server/index.mjs
 ls -l "$TARBALL"
 
 echo "==> 3/4 经跳板 $JUMP_IP 上传到 $TARGET_IP"
-scp "${SSH_OPTS[@]}" -J "root@$JUMP_IP" "$TARBALL" "root@$TARGET_IP:/tmp/wdm-deploy.tgz"
+LOCAL_MD5="$(md5 -q "$TARBALL")"
+cat "$TARBALL" | ssh "${SSH_OPTS[@]}" -J "root@$JUMP_IP" "root@$TARGET_IP" 'cat > /tmp/wdm-deploy.tgz'
+REMOTE_MD5="$(ssh "${SSH_OPTS[@]}" -J "root@$JUMP_IP" "root@$TARGET_IP" 'md5sum /tmp/wdm-deploy.tgz' | awk '{print $1}')"
+[[ "$LOCAL_MD5" == "$REMOTE_MD5" ]] || die "上传校验失败（local=${LOCAL_MD5} remote=${REMOTE_MD5}）"
+echo "上传校验 OK（md5=${REMOTE_MD5}）"
 
 echo "==> 4/4 备份 / 替换 / 重启 / 验证"
 ssh "${SSH_OPTS[@]}" -J "root@$JUMP_IP" "root@$TARGET_IP" 'bash -s' <<REMOTE

@@ -350,6 +350,95 @@ body {
   opacity: 0.8;
 }
 
+/* ---- 上传进度面板 ---- */
+.upload-panel {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 40px;
+  background: #262b34;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
+  z-index: 20;
+}
+
+.upload-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.upload-title {
+  font-weight: 600;
+}
+
+.upload-head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.upload-speed {
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-cancel {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.upload-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.upload-line-label {
+  width: 52px;
+  flex: none;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.upload-bar {
+  flex: 1;
+  height: 8px;
+  background: #14171c;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.upload-bar > i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.15s linear;
+}
+
+.upload-line-meta {
+  width: 108px;
+  flex: none;
+  text-align: right;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-name {
+  margin-top: 8px;
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---- Modal ---- */
 .modal-overlay {
   position: fixed;

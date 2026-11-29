@@ -187,6 +187,12 @@ export const api = createApi({
       query: (path) => ({ url: 'pan123/direct-link', params: { path } }),
     }),
 
+    // ---- SFTP 挂载：SSH 到源服务器跑 md5sum ----
+    // 仅对 SFTP 驱动挂载的文件有效；后端用挂载里的凭据 SSH 执行 md5sum，不下载文件
+    sftpMd5: builder.mutation<{ code: number; message: string; data?: { md5: string; path: string } }, string>({
+      query: (srcPath) => ({ url: 'sftp/md5', method: 'POST', body: { srcPath } }),
+    }),
+
     // ---- 传输任务 ----
     // 复制/移动在 OpenList 侧是异步任务，进度需轮询任务列表获取
     taskUndone: builder.query<TaskListResponse, TaskKind>({
@@ -231,6 +237,7 @@ export const {
   useGetReuseJobQuery,
   useLazyGetReuseJobQuery,
   useLazyGenerateDirectLinkQuery,
+  useSftpMd5Mutation,
   useTaskUndoneQuery,
   useCancelTaskMutation,
   useRetryTaskMutation,
