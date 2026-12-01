@@ -66,7 +66,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
       }, 0)
       return () => clearTimeout(t)
     }
-  }, [dialog])
+  }, [dialog?.kind])
 
   const submitPrompt = () => {
     if (dialog?.kind !== 'prompt') return

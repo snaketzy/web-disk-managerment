@@ -3,10 +3,24 @@ import type {
   DriverInfo,
   FsGetResponse,
   FsListResponse,
+  FsTransferJob,
   OpResult,
+  PansouResource,
+  PansouResourceStatus,
+  PansouSearchResult,
+  PansouSettings,
+  PansouSettingsResponse,
+  PansouState,
+  PansouSubscription,
+  Pan123ShareData,
+  Pan123TransferItemResult,
+  RcloneJob,
   ReuseJob,
   StorageItem,
   StorageRecord,
+  StrmJob,
+  StrmScanData,
+  StrmSource,
   TaskInfo,
   TaskKind,
 } from '../../types'
@@ -52,6 +66,7 @@ interface TaskListResponse {
   data?: TaskInfo[]
 }
 
+// OpenList 的 copy/move 为异步任务：接口立即返回创建的任务列表
 interface SimpleResponse {
   code: number
   message: string
@@ -64,10 +79,58 @@ interface DirectLinkResponse {
   data?: { url: string }
 }
 
+interface PansouSimpleResponse {
+  code: number
+  message: string
+  data?: unknown
+}
+
+interface PansouSubscriptionsResponse {
+  code: number
+  message: string
+  data?: PansouSubscription[]
+}
+
+interface PansouResourcesResponse {
+  code: number
+  message: string
+  data?: { content: PansouResource[]; total: number; page: number; pageSize: number }
+}
+
+interface PansouStateResponse {
+  code: number
+  message: string
+  data?: PansouState
+}
+
+interface Pan123ShareParseResponse {
+  code: number
+  message: string
+  data?: Pan123ShareData
+}
+
+interface Pan123TransferResponse {
+  code: number
+  message: string
+  data?: { results: Pan123TransferItemResult[] }
+}
+
+interface Pan123ExistsResponse {
+  code: number
+  message: string
+  data?: { results: { name: string; exists: boolean }[] }
+}
+
+interface StrmScanResponse {
+  code: number
+  message: string
+  data?: StrmScanData
+}
+
 export const api = createApi({
   reducerPath: 'api',
   baseQuery: fetchBaseQuery({ baseUrl: '/api' }),
-  tagTypes: ['List', 'Storages', 'Tasks'],
+  tagTypes: ['List', 'Storages', 'Tasks', 'PansouSettings', 'PansouSubs', 'PansouResources'],
   endpoints: (builder) => ({
     getConfig: builder.query<{ openlistUrl: string; hasToken: boolean }, void>({
       query: () => 'config',
@@ -98,13 +161,16 @@ export const api = createApi({
       query: (body) => ({ url: 'fs/remove', method: 'POST', body }),
       invalidatesTags: ['List'],
     }),
-    copy: builder.mutation<OpResult, { src_dir: string; dst_dir: string; names: string[] }>({
-      query: (body) => ({ url: 'fs/copy', method: 'POST', body }),
-      invalidatesTags: ['List', 'Tasks'],
+    // 移动/复制改为后端异步任务：立即返回 jobId，实际调用在后台跑（避免长请求被中间层掐断），
+    // 前端轮询 getTransferJob 拿状态。
+    startTransfer: builder.mutation<
+      { code: number; message: string; data?: { jobId: string } },
+      { mode: 'copy' | 'move'; src_dir: string; dst_dir: string; names: string[] }
+    >({
+      query: (body) => ({ url: 'fs/transfer', method: 'POST', body }),
     }),
-    move: builder.mutation<OpResult, { src_dir: string; dst_dir: string; names: string[] }>({
-      query: (body) => ({ url: 'fs/move', method: 'POST', body }),
-      invalidatesTags: ['List', 'Tasks'],
+    getTransferJob: builder.query<{ code: number; message: string; data?: FsTransferJob }, string>({
+      query: (id) => `fs/transfer/${id}`,
     }),
     newFile: builder.mutation<OpResult, { path: string }>({
       query: (body) => ({ url: 'fs/newfile', method: 'POST', body }),
@@ -193,6 +259,19 @@ export const api = createApi({
       query: (srcPath) => ({ url: 'sftp/md5', method: 'POST', body: { srcPath } }),
     }),
 
+    // ---- feral(SFTP) → R2(S3)：在源服务器本机用 rclone 直传 ----
+    // 源驱动为 SFTP、目标驱动为 S3 时由后端自动分流；返回 jobId 供轮询进度
+    startRcloneTransfer: builder.mutation<
+      { code: number; message: string; data?: { jobId: string } },
+      { mode: 'copy' | 'move'; src_dir: string; dst_dir: string; dst_mount: string; names: string[] }
+    >({
+      query: (body) => ({ url: 'rclone/transfer', method: 'POST', body }),
+      invalidatesTags: ['List'],
+    }),
+    getRcloneJob: builder.query<{ code: number; message: string; data?: RcloneJob }, string>({
+      query: (id) => `rclone/job/${id}`,
+    }),
+
     // ---- 传输任务 ----
     // 复制/移动在 OpenList 侧是异步任务，进度需轮询任务列表获取
     taskUndone: builder.query<TaskListResponse, TaskKind>({
@@ -207,6 +286,121 @@ export const api = createApi({
       query: ({ kind, tid }) => ({ url: `task/${kind}/retry`, method: 'POST', params: { tid } }),
       invalidatesTags: ['Tasks'],
     }),
+
+    // ---- PanSou 资源追新 ----
+    getPansouSettings: builder.query<PansouSettingsResponse, void>({
+      query: () => 'pansou/settings',
+      providesTags: ['PansouSettings'],
+    }),
+    savePansouSettings: builder.mutation<
+      { code: number; message: string; data?: PansouSettings },
+      PansouSettings & { clearCredentials?: boolean }
+    >({
+      query: (body) => ({ url: 'pansou/settings', method: 'PUT', body }),
+      invalidatesTags: ['PansouSettings'],
+    }),
+    connectPansou: builder.mutation<PansouSimpleResponse, void>({
+      query: () => ({ url: 'pansou/connect', method: 'POST' }),
+    }),
+    searchPansou: builder.mutation<
+      { code: number; message: string; data?: PansouSearchResult },
+      { query: string; source?: string; cloudTypes?: string[]; include?: string[]; exclude?: string[] }
+    >({
+      query: (body) => ({ url: 'pansou/search', method: 'POST', body }),
+    }),
+    getPansouState: builder.query<PansouStateResponse, void>({
+      query: () => 'pansou/state',
+    }),
+
+    getPansouSubscriptions: builder.query<PansouSubscriptionsResponse, void>({
+      query: () => 'pansou/subscriptions',
+      providesTags: ['PansouSubs'],
+    }),
+    createPansouSubscription: builder.mutation<
+      { code: number; message: string; data?: PansouSubscription },
+      Partial<PansouSubscription>
+    >({
+      query: (body) => ({ url: 'pansou/subscriptions', method: 'POST', body }),
+      invalidatesTags: ['PansouSubs'],
+    }),
+    updatePansouSubscription: builder.mutation<
+      { code: number; message: string; data?: PansouSubscription },
+      Partial<PansouSubscription> & { id: string }
+    >({
+      query: ({ id, ...body }) => ({ url: `pansou/subscriptions/${id}`, method: 'PUT', body }),
+      invalidatesTags: ['PansouSubs'],
+    }),
+    deletePansouSubscription: builder.mutation<PansouSimpleResponse, string>({
+      query: (id) => ({ url: `pansou/subscriptions/${id}`, method: 'DELETE' }),
+      invalidatesTags: ['PansouSubs'],
+    }),
+    runPansouSubscription: builder.mutation<PansouSimpleResponse, string>({
+      query: (id) => ({ url: `pansou/subscriptions/${id}/run`, method: 'POST' }),
+    }),
+
+    getPansouResources: builder.query<
+      PansouResourcesResponse,
+      { status?: string; subscription?: string; q?: string; page?: number; pageSize?: number }
+    >({
+      query: (params) => ({ url: 'pansou/resources', params }),
+      providesTags: ['PansouResources'],
+    }),
+    updatePansouResource: builder.mutation<
+      { code: number; message: string; data?: PansouResource },
+      { id: string; status: PansouResourceStatus }
+    >({
+      query: ({ id, status }) => ({ url: `pansou/resources/${id}`, method: 'PUT', body: { status } }),
+      invalidatesTags: ['PansouResources'],
+    }),
+    deletePansouResource: builder.mutation<PansouSimpleResponse, string>({
+      query: (id) => ({ url: `pansou/resources/${id}`, method: 'DELETE' }),
+      invalidatesTags: ['PansouResources'],
+    }),
+
+    // ---- 123 云盘转存（分享 Etag → 秒传） ----
+    parsePan123Share: builder.mutation<
+      Pan123ShareParseResponse,
+      { url: string; password?: string; parentFileId?: number; recursive?: boolean }
+    >({
+      query: (body) => ({ url: 'pan123/share/parse', method: 'POST', body }),
+    }),
+    transferPan123Share: builder.mutation<
+      Pan123TransferResponse,
+      {
+        dstMount: string
+        dstDir: string
+        items: { name: string; size: number; md5: string }[]
+        // 目标目录不存在时是否自动创建（用于「转存时新建同名目录」）
+        createMissing?: boolean
+      }
+    >({
+      query: (body) => ({ url: 'pan123/transfer', method: 'POST', body }),
+      invalidatesTags: ['List'],
+    }),
+    // 只读校验：判断这些目录名是否已存在于 123 目标目录下（不创建任何文件）
+    checkPan123Exists: builder.mutation<
+      Pan123ExistsResponse,
+      { dstMount: string; dstDir: string; names: string[] }
+    >({
+      query: (body) => ({ url: 'pan123/exists', method: 'POST', body }),
+    }),
+
+    // ---- 123 盘 strm 管理系统 ----
+    // 递归扫描源目录，列出所有视频文件（生成前预览）
+    scanStrm: builder.mutation<StrmScanResponse, { dir: string }>({
+      query: (body) => ({ url: 'strm/scan', method: 'POST', body }),
+    }),
+    // 生成 strm（异步任务）：每个源目录/文件 × 每个目标目录，返回 jobId 供轮询
+    generateStrm: builder.mutation<
+      { code: number; message: string; data?: { jobId: string } },
+      { sources: StrmSource[]; dstDirs: string[] }
+    >({
+      query: (body) => ({ url: 'strm/generate', method: 'POST', body }),
+      invalidatesTags: ['List'],
+    }),
+    getStrmJob: builder.query<{ code: number; message: string; data?: StrmJob }, string>({
+      query: (id) => `strm/job/${id}`,
+    }),
   }),
 })
 
@@ -219,8 +413,8 @@ export const {
   useMkdirMutation,
   useRenameMutation,
   useRemoveMutation,
-  useCopyMutation,
-  useMoveMutation,
+  useStartTransferMutation,
+  useLazyGetTransferJobQuery,
   useNewFileMutation,
   usePutFileMutation,
   useAdminStoragesQuery,
@@ -238,7 +432,28 @@ export const {
   useLazyGetReuseJobQuery,
   useLazyGenerateDirectLinkQuery,
   useSftpMd5Mutation,
+  useStartRcloneTransferMutation,
+  useLazyGetRcloneJobQuery,
   useTaskUndoneQuery,
   useCancelTaskMutation,
   useRetryTaskMutation,
+  useGetPansouSettingsQuery,
+  useSavePansouSettingsMutation,
+  useConnectPansouMutation,
+  useSearchPansouMutation,
+  useGetPansouStateQuery,
+  useGetPansouSubscriptionsQuery,
+  useCreatePansouSubscriptionMutation,
+  useUpdatePansouSubscriptionMutation,
+  useDeletePansouSubscriptionMutation,
+  useRunPansouSubscriptionMutation,
+  useGetPansouResourcesQuery,
+  useUpdatePansouResourceMutation,
+  useDeletePansouResourceMutation,
+  useParsePan123ShareMutation,
+  useTransferPan123ShareMutation,
+  useCheckPan123ExistsMutation,
+  useScanStrmMutation,
+  useGenerateStrmMutation,
+  useLazyGetStrmJobQuery,
 } = api

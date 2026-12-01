@@ -4,6 +4,8 @@ import multer from 'multer'
 import { Client as SshClient } from 'ssh2'
 import path from 'node:path'
 import fs from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -21,7 +23,26 @@ dotenv.config({ path: path.join(ROOT, '.env') })
 const PORT = Number(process.env.PORT || 3001)
 const DEFAULT_OPENLIST_URL = isProd ? 'https://openlist.laybackzzz.com' : 'http://127.0.0.1:5244'
 const OPENLIST_URL = (process.env.OPENLIST_URL || DEFAULT_OPENLIST_URL).replace(/\/+$/, '')
+// 可选：服务器到 OpenList 的 API 请求改走源站直连，绕过 Cloudflare 对其回源请求约 100s 的超时
+// （大文件/大目录的同挂载移动/复制为同步执行，实测可达 2 分钟，会被 Cloudflare 以 524 掐断）。
+//   OPENLIST_ORIGIN 例：http://45.32.56.92（Vultr 源站）或 http://127.0.0.1:5244（与 OpenList 同机时）
+//   OPENLIST_HOST   例：openlist.laybackzzz.com（源站 Nginx 需正确的 Host 才能路由；同机走 127.0.0.1 时可不填）
+// 注意：OPENLIST_URL 仍保持对外公开地址，用于生成浏览器可直接打开的 raw_url。
+const OPENLIST_ORIGIN = (process.env.OPENLIST_ORIGIN || '').replace(/\/+$/, '')
+const OPENLIST_HOST = (process.env.OPENLIST_HOST || '').trim()
 const TOKEN = (process.env.OPENLIST_TOKEN || '').trim()
+
+// strm 管理：strm 内放自建接口地址（接口间接层）；对外基址与签名密钥可配置
+const STRM_PUBLIC_BASE = (process.env.STRM_PUBLIC_BASE || 'https://wdm.laybackzzz.com').replace(/\/+$/, '')
+const STRM_SIGN_SECRET = (process.env.STRM_SIGN_SECRET || TOKEN || 'wdm-strm').trim()
+
+// 123 直链 URL 鉴权：账号在「直链 -> 基础功能配置 -> URL鉴权」里设置的鉴权密钥。
+// 开启鉴权后，开放平台 API 返回的直链不带 auth_key，需调用方自行签名追加，否则 CDN 返回
+// 403（{"code":1026,"message":"鉴权失败,未发现 auth_key"}）。
+// 算法：auth_key = <expire>-<rand>-<uid>-<md5(解码后的URL路径-expire-rand-uid-鉴权密钥)>
+const PAN123_AUTH_KEY = (process.env.PAN123_AUTH_KEY || '').trim()
+// 签名有效期（秒）：需覆盖单次播放（含暂停后 seek 复用同一 URL），默认 6 小时
+const PAN123_AUTH_TTL = Number(process.env.PAN123_AUTH_TTL || 21600)
 
 const app = express()
 app.use(express.json({ limit: '16mb' }))
@@ -42,8 +63,53 @@ async function parseJson(res) {
   }
 }
 
+// OpenList 请求入口：默认走 OPENLIST_URL；配置了 OPENLIST_ORIGIN 时改走源站直连，
+// 用原生 http/https 发送以便覆盖 Host 头（Node 的全局 fetch 不允许改写 Host）。
+// 返回与 fetch Response 兼容的最小对象：{ status, statusText, text() }。
+function olFetch(pathname, init = {}) {
+  if (!OPENLIST_ORIGIN) return fetch(OPENLIST_URL + pathname, init)
+  const target = new URL(OPENLIST_ORIGIN + pathname)
+  const mod = target.protocol === 'https:' ? https : http
+  const headers = { ...(init.headers || {}) }
+  if (OPENLIST_HOST) headers.Host = OPENLIST_HOST
+  const body = init.body
+  if (body != null && headers['Content-Length'] == null) {
+    headers['Content-Length'] = Buffer.isBuffer(body) ? body.length : Buffer.byteLength(String(body))
+  }
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || (target.protocol === 'https:' ? 443 : 80),
+        path: target.pathname + target.search,
+        method: init.method || 'GET',
+        headers,
+      },
+      (res) => {
+        const chunks = []
+        res.on('data', (c) => chunks.push(c))
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks)
+          resolve({
+            status: res.statusCode,
+            statusText: res.statusMessage,
+            text: async () => buf.toString('utf8'),
+          })
+        })
+      },
+    )
+    // 大对象移动/复制在 OpenList 侧为同步执行，期间不向客户端发送任何字节；
+    // 开启 TCP keepalive，避免中间的 NAT / 防火墙把空闲连接当作失效连接掐断。
+    req.on('socket', (socket) => socket.setKeepAlive(true, 15000))
+    req.on('error', reject)
+    if (body != null) req.write(body)
+    req.end()
+  })
+}
+
 async function olJson(pathname, body) {
-  const res = await fetch(OPENLIST_URL + pathname, {
+  const res = await olFetch(pathname, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body ?? {}),
@@ -52,7 +118,7 @@ async function olJson(pathname, body) {
 }
 
 async function olPut(filePath, buffer) {
-  const res = await fetch(OPENLIST_URL + '/api/fs/put', {
+  const res = await olFetch('/api/fs/put', {
     method: 'PUT',
     headers: {
       ...authHeaders(),
@@ -72,12 +138,12 @@ function buildQuery(query = {}) {
 }
 
 async function olGetJson(pathname, query = {}) {
-  const res = await fetch(OPENLIST_URL + pathname + buildQuery(query), { headers: authHeaders() })
+  const res = await olFetch(pathname + buildQuery(query), { headers: authHeaders() })
   return { status: res.status, json: await parseJson(res) }
 }
 
 async function olPostQuery(pathname, query = {}) {
-  const res = await fetch(OPENLIST_URL + pathname + buildQuery(query), {
+  const res = await olFetch(pathname + buildQuery(query), {
     method: 'POST',
     headers: authHeaders(),
   })
@@ -167,8 +233,50 @@ const forward = (pathname) => async (req, res) => {
 app.post('/api/fs/mkdir', forward('/api/fs/mkdir'))
 app.post('/api/fs/rename', forward('/api/fs/rename'))
 app.post('/api/fs/remove', forward('/api/fs/remove'))
-app.post('/api/fs/copy', forward('/api/fs/copy'))
-app.post('/api/fs/move', forward('/api/fs/move'))
+
+// 移动 / 复制：大目录、大对象的同挂载操作在 OpenList 侧是同步执行的（COS 同挂载实为 copy+delete），
+// 实测可达 2 分钟以上。若让浏览器一直挂着这个请求，会被中间层掐断（Cloudflare 524 / 网络空闲 ETIMEDOUT）。
+// 故改为后端异步任务：POST 立即返回 jobId，实际调用在后台跑；前端轮询 GET 拿状态。
+const transferJobs = new Map()
+
+async function runFsTransfer(job, { mode, src_dir, dst_dir, names }) {
+  const pathname = mode === 'copy' ? '/api/fs/copy' : '/api/fs/move'
+  job.message = '正在向 OpenList 提交任务…'
+  const { json } = await olJson(pathname, { src_dir, dst_dir, names })
+  job.result = json
+  // OpenList 的业务错误也以 HTTP 200 返回（body 里 code!==200）
+  if (json?.code !== 200) {
+    job.state = 'error'
+    job.message = json?.message || '操作失败'
+    return
+  }
+  // 两种成功形态：返回 tasks（OpenList 侧异步任务，进度见底部任务栏）；无 tasks 表示同步完成
+  const tasks = json?.data?.tasks
+  job.taskCount = Array.isArray(tasks) ? tasks.length : 0
+  job.state = 'done'
+  job.message = job.taskCount ? `已提交 ${job.taskCount} 项任务` : String(json?.data?.message || '完成')
+}
+
+app.post('/api/fs/transfer', (req, res) => {
+  const { mode, src_dir, dst_dir, names } = req.body || {}
+  if ((mode !== 'copy' && mode !== 'move') || !src_dir || !dst_dir || !Array.isArray(names) || !names.length) {
+    return fail(res, new Error('参数不完整'), 400)
+  }
+  const jobId = crypto.randomUUID()
+  const job = { state: 'running', mode, message: '准备中…', taskCount: 0, result: null }
+  transferJobs.set(jobId, job)
+  runFsTransfer(job, { mode, src_dir, dst_dir, names }).catch((e) => {
+    job.state = 'error'
+    job.message = String(e?.message || e)
+  })
+  res.json({ code: 200, message: 'success', data: { jobId } })
+})
+
+app.get('/api/fs/transfer/:id', (req, res) => {
+  const job = transferJobs.get(req.params.id)
+  if (!job) return fail(res, new Error('任务不存在或已过期'), 404)
+  res.json({ code: 200, message: 'success', data: job })
+})
 
 app.post('/api/fs/newfile', async (req, res) => {
   const filePath = req.body?.path
@@ -332,10 +440,11 @@ app.post('/api/task/:kind/:action', async (req, res) => {
   } catch (e) { fail(res, e) }
 })
 
-// ---- 123 云盘「秒传」（按 MD5 复用，绕过 10GB 单文件上限） -------------------
-// 秒传原理：123 开放平台 create 接口带 etag(md5) 调用，若服务端已存在同 md5 的文件
-// 则返回 reuse=true，只加引用、不传字节，因此不受「新上传文件」的 10GB 大小限制。
-// 限制：etag 只接受 MD5（sha1 会返回 The Etag value is invalid）。
+// ---- 123 云盘「秒传」（按哈希复用，绕过 10GB 单文件上限） -------------------
+// 秒传原理：123 开放平台提供两种复用接口，命中服务端已有文件即返回 reuse=true，
+// 只加引用、不传字节，因此不受「新上传文件」的 10GB 大小限制：
+//   1) POST /upload/v1/file/create        body.etag = MD5（create 的 etag 只认 MD5）
+//   2) POST /upload/v2/file/sha1_reuse    body.sha1 = SHA1（源盘只给 SHA1 时用，如 115）
 
 const PAN123_BASE = 'https://open-api.123pan.com'
 const PAN123_HEADERS = () => ({ 'Content-Type': 'application/json', Platform: 'open_platform' })
@@ -368,18 +477,40 @@ async function pan123List(token, parentId) {
 }
 
 // 把挂载下的相对路径逐级解析成 123 的目录 fileID（根为 0）
-async function pan123ResolveParent(token, segments) {
+// create=true 时，缺失的目录会先创建再解析（用于「转存时新建同名目录」）
+async function pan123Mkdir(token, parentId, name) {
+  const res = await fetch(`${PAN123_BASE}/upload/v1/file/mkdir`, {
+    method: 'POST',
+    headers: { ...PAN123_HEADERS(), Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ name, parentId, type: 1 }),
+  })
+  const out = await parseJson(res)
+  if (out.code !== 0) throw new Error(out.message || '创建 123 目录失败')
+  return out.data?.dirID ?? out.data?.dirId ?? out.data?.fileId
+}
+
+async function pan123ResolveParent(token, segments, { create = false } = {}) {
   let pid = 0
   for (const seg of segments) {
-    const list = await pan123List(token, pid)
-    const hit = list.find((i) => i.filename === seg && i.type === 1)
+    let list = await pan123List(token, pid)
+    let hit = list.find((i) => i.filename === seg && i.type === 1)
+    if (!hit && create) {
+      try {
+        await pan123Mkdir(token, pid, seg)
+      } catch {
+        /* 可能已存在（并发/同名），下面重新列一次确认 */
+      }
+      list = await pan123List(token, pid)
+      hit = list.find((i) => i.filename === seg && i.type === 1)
+    }
     if (!hit) throw new Error(`123 上找不到目录：${seg}`)
     pid = hit.fileID ?? hit.fileId
   }
   return pid
 }
 
-async function reuseToPan123({ dstMount, dstDir, filename, size, md5 }) {
+// 解析一次目标挂载 + 123 令牌 + 父目录 fileID，供批量秒传复用（避免每个文件重复请求）
+async function prepareReuseContext({ dstMount, dstDir, createMissing = false }) {
   const { json } = await olGetJson('/api/admin/storage/list')
   const rec = (json.data?.content || []).find((s) => s.mount_path === dstMount)
   if (!rec) throw new Error(`目标挂载不存在：${dstMount}`)
@@ -396,25 +527,58 @@ async function reuseToPan123({ dstMount, dstDir, filename, size, md5 }) {
   const token = await pan123Token(ClientID, ClientSecret)
   const mountSegs = dstMount.split('/').filter(Boolean)
   const allSegs = String(dstDir || '/').split('/').filter(Boolean)
-  const parentId = await pan123ResolveParent(token, allSegs.slice(mountSegs.length))
+  const parentId = await pan123ResolveParent(token, allSegs.slice(mountSegs.length), { create: createMissing })
+  return { token, parentId }
+}
 
+// 用已准备好的上下文发起单次 123 秒传（不刷新 OpenList 缓存，由调用方统一刷新）
+async function reuseWithContext(ctx, { filename, size, md5 }) {
   const res = await fetch(`${PAN123_BASE}/upload/v1/file/create`, {
     method: 'POST',
-    headers: { ...PAN123_HEADERS(), Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ parentFileId: parentId, filename, etag: md5, size: Number(size) }),
+    headers: { ...PAN123_HEADERS(), Authorization: `Bearer ${ctx.token}` },
+    body: JSON.stringify({ parentFileId: ctx.parentId, filename, etag: md5, size: Number(size) }),
   })
   const out = await parseJson(res)
   if (out.code !== 0) throw new Error(out.message || '123 秒传请求失败')
   if (!out.data?.reuse) return { reuse: false, message: '123 上不存在该文件，无法秒传（普通上传会超 10GB 上限）' }
+  return { reuse: true, fileId: out.data.fileId ?? out.data.fileID }
+}
 
+// 用 SHA1 发起 123 秒传：仅当源盘只给出 SHA1（115 / 阿里云盘 / 夸克）时使用。
+// 注意：sha1_reuse 的父目录字段名是 parentFileID（大写 D），与 create 的 parentFileId 不同。
+async function reuseWithSha1(ctx, { filename, size, sha1 }) {
+  const res = await fetch(`${PAN123_BASE}/upload/v2/file/sha1_reuse`, {
+    method: 'POST',
+    headers: { ...PAN123_HEADERS(), Authorization: `Bearer ${ctx.token}` },
+    body: JSON.stringify({
+      parentFileID: ctx.parentId,
+      filename,
+      sha1: String(sha1).toLowerCase(),
+      size: Number(size),
+      duplicate: 2,
+    }),
+  })
+  const out = await parseJson(res)
+  if (out.code !== 0) throw new Error(out.message || '123 SHA1 秒传请求失败')
+  if (!out.data?.reuse) return { reuse: false, message: '123 上不存在该文件，无法秒传（普通上传会超 10GB 上限）' }
+  return { reuse: true, fileId: out.data.fileID ?? out.data.fileId }
+}
+
+async function reuseToPan123({ dstMount, dstDir, filename, size, md5, sha1, createMissing = false }) {
+  const ctx = await prepareReuseContext({ dstMount, dstDir, createMissing })
+  const out = sha1
+    ? await reuseWithSha1(ctx, { filename, size, sha1 })
+    : await reuseWithContext(ctx, { filename, size, md5 })
   // 秒传绕过了 OpenList，直接在 123 上建了文件；OpenList 会缓存目录列表，
   // 这里主动 refresh 一次，否则前端刷新时仍拿到旧（看起来是空）的列表
-  try {
-    await olJson('/api/fs/list', { path: dstDir || '/', page: 1, per_page: 0, refresh: true })
-  } catch {
-    /* 刷新缓存失败不影响秒传结果 */
+  if (out.reuse) {
+    try {
+      await olJson('/api/fs/list', { path: dstDir || '/', page: 1, per_page: 0, refresh: true })
+    } catch {
+      /* 刷新缓存失败不影响秒传结果 */
+    }
   }
-  return { reuse: true, fileId: out.data.fileId ?? out.data.fileID }
+  return out
 }
 
 // 远程源文件：无现成 md5 时，经 OpenList 流式下载并边读边算 md5（不落盘）
@@ -434,6 +598,59 @@ async function md5OfRemoteFile(filePath, onProgress) {
     onProgress?.(read)
   }
   return hash.digest('hex')
+}
+
+// 百度网盘挂载不通过 OpenList 暴露 hash，但百度官方 list 接口返回文件 md5。
+// 这里直接按挂载路径调百度接口取 md5（避免经 OpenList 下载整个文件再算）。
+// 返回空串表示取不到或 md5 非法，调用方应回退到下载计算。
+async function baiduMd5ForPath(srcPath) {
+  const { json } = await olGetJson('/api/admin/storage/list')
+  const recs = json.data?.content || []
+  const rec = recs
+    .filter((s) => s.driver === 'BaiduNetdisk' && (srcPath === s.mount_path || srcPath.startsWith(s.mount_path + '/')))
+    .sort((a, b) => b.mount_path.length - a.mount_path.length)[0]
+  if (!rec) return ''
+  let addition = {}
+  try {
+    addition = JSON.parse(rec.addition || '{}')
+  } catch {
+    return ''
+  }
+  const accessToken = addition.AccessToken || addition.access_token
+  if (!accessToken) return ''
+
+  const inner = srcPath.slice(rec.mount_path.length) || '/'
+  const dir = parentDir(inner) || '/'
+  const name = baseName(inner)
+  if (!name) return ''
+
+  for (let page = 1; page <= 20; page++) {
+    const q = new URLSearchParams({
+      method: 'list',
+      access_token: accessToken,
+      dir,
+      web: '1',
+      order: 'name',
+      desc: '0',
+      showempty: '0',
+      page: String(page),
+      num: '1000',
+    })
+    let out
+    try {
+      const res = await fetch('https://pan.baidu.com/api/list?' + q, { headers: { 'User-Agent': 'netdisk' } })
+      out = await parseJson(res)
+    } catch {
+      return ''
+    }
+    if (out.errno !== 0) return ''
+    const list = out.list || []
+    const hit = list.find((i) => !i.isdir && i.server_filename === name)
+    const md5 = String(hit?.md5 || '').toLowerCase()
+    if (hit) return /^[0-9a-f]{32}$/.test(md5) ? md5 : ''
+    if (list.length < 1000) return ''
+  }
+  return ''
 }
 
 const reuseJobs = new Map()
@@ -459,18 +676,43 @@ async function runRemoteReuse(job, { srcPath, dstMount, dstDir }) {
 
   const size = item.size
   job.totalBytes = size
-  let md5 = item.hash_info?.md5 || item.hashinfo?.md5 || ''
-  if (!md5) {
+  const hashInfo = item.hash_info || item.hashinfo || {}
+  const sha1 = hashInfo.sha1 || ''
+  let knownMd5 = hashInfo.md5 || ''
+
+  // 百度挂载不通过 OpenList 暴露 hash：尝试直接调百度 list 接口取 md5（零下载）
+  if (!sha1 && !knownMd5) {
+    knownMd5 = await baiduMd5ForPath(srcPath).catch(() => '')
+  }
+
+  job.phase = 'submit'
+  let out = null
+
+  // 源盘直接给出 SHA1（如 115 / 阿里云盘 / 夸克）：优先走 123 的 sha1_reuse，零下载
+  if (sha1) {
+    job.message = '用源盘 SHA1 提交 123 秒传…'
+    out = await reuseToPan123({ dstMount, dstDir, filename: name, size, sha1 })
+  }
+
+  // SHA1 未命中且源盘自带 MD5：改用 MD5 走 create 复用（仍无需下载）
+  if ((!out || !out.reuse) && knownMd5) {
+    job.message = '用源盘 MD5 提交 123 秒传…'
+    out = await reuseToPan123({ dstMount, dstDir, filename: name, size, md5: knownMd5 })
+  }
+
+  // 两种哈希都没有：退化为经 OpenList 流式下载并计算 MD5（不落盘）
+  if (!out) {
     job.phase = 'md5'
     job.message = '读取源文件计算 MD5…'
-    md5 = await md5OfRemoteFile(srcPath, (read) => {
+    const md5 = await md5OfRemoteFile(srcPath, (read) => {
       job.readBytes = read
       job.progress = size ? Math.min(0.99, read / size) : 0
     })
+    job.phase = 'submit'
+    job.message = '提交 123 秒传…'
+    out = await reuseToPan123({ dstMount, dstDir, filename: name, size, md5 })
   }
-  job.phase = 'submit'
-  job.message = '提交 123 秒传…'
-  const out = await reuseToPan123({ dstMount, dstDir, filename: name, size, md5 })
+
   job.result = out
   job.progress = 1
   job.state = 'done'
@@ -539,6 +781,27 @@ async function pan123FileId(token, segments) {
   return hit.fileID ?? hit.fileId
 }
 
+// 给 123 直链追加 URL 鉴权签名（账号开启 URL鉴权 后必需）。
+// 未配置鉴权密钥时原样返回；解析失败也原样返回（保持向后兼容）。
+function pan123SignDirectLink(rawUrl) {
+  if (!PAN123_AUTH_KEY) return rawUrl
+  let uid = ''
+  let path = ''
+  try {
+    const u = new URL(rawUrl)
+    uid = u.pathname.split('/').filter(Boolean)[0] || ''
+    path = decodeURIComponent(u.pathname)
+  } catch {
+    return rawUrl
+  }
+  if (!uid) return rawUrl
+  const expire = Math.floor(Date.now() / 1000) + PAN123_AUTH_TTL
+  const rand = Math.floor(Math.random() * 1e6)
+  const md5 = crypto.createHash('md5').update(`${path}-${expire}-${rand}-${uid}-${PAN123_AUTH_KEY}`).digest('hex')
+  const authKey = `${expire}-${rand}-${uid}-${md5}`
+  return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}auth_key=${authKey}`
+}
+
 async function pan123DirectLink(filePath) {
   const { mount, ClientID, ClientSecret } = await pan123CredsForPath(filePath)
   const mountSegs = mount.split('/').filter(Boolean)
@@ -556,7 +819,7 @@ async function pan123DirectLink(filePath) {
   if (out.code !== 0) throw new Error(out.message || '获取 123 直链失败')
   const url = out.data?.url
   if (typeof url !== 'string' || !url) throw new Error('123 未返回有效直链')
-  return url
+  return pan123SignDirectLink(url)
 }
 
 app.get('/api/pan123/direct-link', async (req, res) => {
@@ -565,6 +828,403 @@ app.get('/api/pan123/direct-link', async (req, res) => {
   try {
     const url = await pan123DirectLink(filePath)
     res.json({ code: 200, message: 'success', data: { url } })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
+// ---- 123 云盘「分享转存」（分享 Etag → 秒传，跨账号） ----------------------
+// 思路：123 分享页的 /b/api/share/get 会返回每个文件的 Etag（即 MD5），
+// 拿到 MD5 后直接走既有秒传链路 reuseToPan123（开放平台按 md5 复用），
+// 因此无需保存 123 账号密码，也无需真正下载分享文件。
+// 注意：本接口为 123 网页端非公开接口，可能受风控影响。
+
+// 注意：分享接口主域名是 www.123pan.cn；www.123pan.com 现已返回 404 页面（域名迁移）。
+const PAN123_WEB_BASE = 'https://www.123pan.cn'
+
+function pan123WebHeaders() {
+  return {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    Accept: 'application/json, text/plain, */*',
+    Referer: 'https://www.123pan.cn/',
+  }
+}
+
+// 把各种形态的 123 分享地址解析成 shareKey
+// 支持：https://www.123pan.com/s/AbCdEf-1234、https://{uid}.share.123pan.cn/123pan/{key}、
+// 以及直接粘贴的 shareKey 本身
+function parsePan123ShareKey(input) {
+  const raw = String(input || '').trim()
+  if (!raw) throw new Error('请提供 123 分享链接')
+  const m = raw.match(/\/(?:s|123pan)\/([^/?#\s]+)/i)
+  let key = m ? m[1] : raw.replace(/\s+/g, '')
+  key = key.split(/[?#]/)[0].replace(/\.html$/i, '')
+  if (!/^[A-Za-z0-9_-]+$/.test(key)) throw new Error(`无法从链接中解析出分享标识：${raw}`)
+  return key
+}
+
+async function pan123ListShare({ shareKey, pwd, parentFileId = 0 }) {
+  const query = new URLSearchParams({
+    limit: '100',
+    next: '0',
+    orderBy: 'file_name',
+    orderDirection: 'asc',
+    shareKey,
+    SharePwd: pwd || '',
+    ParentFileId: String(parentFileId),
+    Page: '1',
+  })
+  const url = `${PAN123_WEB_BASE}/b/api/share/get?${query}`
+  const res = await fetch(url, { headers: pan123WebHeaders() })
+  const json = await parseJson(res)
+  if (json.code !== 0) throw new Error(json.message || `123 分享接口返回错误（code ${json.code}）`)
+  const data = json.data || {}
+  if (data.Expired) throw new Error('该分享已失效')
+  const list = Array.isArray(data.InfoList) ? data.InfoList : []
+  return {
+    shareName: data.ShareName || data.FileName || '',
+    files: list.map((i) => ({
+      fileId: i.FileId ?? i.fileId,
+      name: i.FileName ?? i.fileName,
+      isDir: Number(i.Type ?? i.type) === 1,
+      size: Number(i.Size ?? i.size ?? 0),
+      md5: String(i.Etag ?? i.etag ?? '').toLowerCase(),
+      parentFileId: i.ParentFileId ?? i.parentFileId,
+    })),
+  }
+}
+
+// 递归遍历分享根下所有目录，扁平化返回全部文件（仅文件，不含目录）
+async function pan123ListShareAll({ shareKey, pwd }) {
+  const files = []
+  let shareName = ''
+  const queue = [{ parent: 0 }]
+  let guard = 0
+  while (queue.length) {
+    if (guard++ > 500) break
+    const { parent } = queue.shift()
+    const out = await pan123ListShare({ shareKey, pwd, parentFileId: parent })
+    if (!shareName) shareName = out.shareName
+    for (const f of out.files) {
+      if (f.isDir) queue.push({ parent: f.fileId })
+      else files.push(f)
+    }
+  }
+  return { shareName, files }
+}
+
+app.post('/api/pan123/share/parse', async (req, res) => {
+  const { url, password, parentFileId, recursive } = req.body || {}
+  try {
+    const shareKey = parsePan123ShareKey(url)
+    const pwd = String(password || '').trim() === '-' ? '' : String(password || '').trim()
+    if (recursive) {
+      const all = await pan123ListShareAll({ shareKey, pwd })
+      return res.json({
+        code: 200,
+        message: 'success',
+        data: { shareKey, shareName: all.shareName, parentFileId: 0, files: all.files, recursive: true },
+      })
+    }
+    const out = await pan123ListShare({ shareKey, pwd, parentFileId: Number(parentFileId) || 0 })
+    res.json({
+      code: 200,
+      message: 'success',
+      data: { shareKey, shareName: out.shareName, parentFileId: Number(parentFileId) || 0, files: out.files },
+    })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
+app.post('/api/pan123/transfer', async (req, res) => {
+  const { dstMount, dstDir, items, createMissing } = req.body || {}
+  if (!dstMount) return fail(res, new Error('请选择转存目标（123 挂载）'), 400)
+  if (!Array.isArray(items) || !items.length) return fail(res, new Error('请选择要转存的文件'), 400)
+  const targetDir = dstDir || dstMount
+  try {
+    // 挂载/令牌/父目录只解析一次，供整批文件复用；准备失败则整批标记失败
+    let ctx
+    try {
+      ctx = await prepareReuseContext({ dstMount, dstDir: targetDir, createMissing: !!createMissing })
+    } catch (e) {
+      const msg = String(e?.message || e)
+      const results = items.map((it) => ({ name: it.name, ok: false, message: msg }))
+      return res.json({ code: 200, message: `成功 0/${results.length}`, data: { results } })
+    }
+
+    const results = new Array(items.length)
+    let cursor = 0
+    const CONCURRENCY = Math.min(6, items.length)
+    async function worker() {
+      while (cursor < items.length) {
+        const idx = cursor++
+        const it = items[idx]
+        try {
+          if (!it.md5) throw new Error('该文件缺少 MD5（Etag），无法秒传')
+          if (!it.name || it.size === undefined || it.size === null) throw new Error('文件信息不完整')
+          const out = await reuseWithContext(ctx, {
+            filename: it.name,
+            size: Number(it.size),
+            md5: String(it.md5).toLowerCase(),
+          })
+          results[idx] = { name: it.name, ok: !!out.reuse, message: out.reuse ? '转存成功' : out.message, fileId: out.fileId }
+        } catch (e) {
+          results[idx] = { name: it.name, ok: false, message: String(e?.message || e) }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker))
+
+    // 秒传完成后统一刷新一次 OpenList 目录缓存（不再逐文件刷新）
+    try {
+      await olJson('/api/fs/list', { path: targetDir, page: 1, per_page: 0, refresh: true })
+    } catch {
+      /* 刷新缓存失败不影响转存结果 */
+    }
+
+    const okCount = results.filter((r) => r.ok).length
+    res.json({ code: 200, message: `成功 ${okCount}/${results.length}`, data: { results } })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
+// ---- 123 云盘「已存在」校验（按目录名比对，只读） ---------------------------
+// 场景：搜索结果页「一键校验」，判断某资源（转存时会新建的目录名）是否已在 123 目标目录下。
+// 仅列目录、按 filename 比对，不创建任何文件/目录；目标目录不存在时视为全部「未存在」。
+// 比对用的归一化键：搜索标题通常带装饰（前导 emoji 如 `🎬`、`【…】` 前缀、
+// 画质/字幕等后缀），而 123 上的目录名是转存时由分享名生成的干净名，直接比对必然误判。
+// 处理：去掉 `{…}` 标记 → 去前导 emoji / 符号 / 方括号装饰 → 截断到首个年份 `(YYYY)`（含）→ 折叠空白并小写。
+// 两侧都归一化后再比，避免「命名目录下有却被判为未存在」。
+function coreCheckKey(s) {
+  let t = String(s || '')
+  t = t.replace(/\{[^{}]*\}/g, ' ') // 去掉 {tmdb-751} 之类的标记
+  t = t.replace(/^[\s\u200d\ufe0f\p{Extended_Pictographic}\u2600-\u27bf\u2b00-\u2bff]+/gu, '') // 去前导 emoji/符号
+  t = t.replace(/^[【\[][^】\]]*[】\]]\s*/, '') // 去前导 【…】 / […]
+  const m = t.match(/^(.*?[（(]\s*(?:19|20)\d{2}\s*[)）])/) // 截断到首个年份括号
+  if (m) t = m[1]
+  return t.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+app.post('/api/pan123/exists', async (req, res) => {
+  const { dstMount, dstDir, names } = req.body || {}
+  if (!dstMount) return fail(res, new Error('请选择 123 挂载'), 400)
+  if (!Array.isArray(names) || !names.length) return fail(res, new Error('缺少待校验名称'), 400)
+  try {
+    const { json } = await olGetJson('/api/admin/storage/list')
+    const rec = (json.data?.content || []).find((s) => s.mount_path === dstMount)
+    if (!rec) throw new Error(`目标挂载不存在：${dstMount}`)
+    if (rec.driver !== '123 Open') throw new Error(`目标挂载不是「123 开放平台」驱动（当前：${rec.driver}）`)
+    let addition = {}
+    try {
+      addition = JSON.parse(rec.addition || '{}')
+    } catch {
+      /* ignore */
+    }
+    const { ClientID, ClientSecret } = addition
+    if (!ClientID || !ClientSecret) throw new Error('目标 123 挂载缺少 ClientID / ClientSecret')
+
+    const token = await pan123Token(ClientID, ClientSecret)
+    const mountSegs = dstMount.split('/').filter(Boolean)
+    const allSegs = String(dstDir || dstMount).split('/').filter(Boolean)
+    let existing = new Set()
+    try {
+      const parentId = await pan123ResolveParent(token, allSegs.slice(mountSegs.length), { create: false })
+      const list = await pan123List(token, parentId)
+      existing = new Set(list.map((i) => coreCheckKey(i.filename)))
+    } catch (e) {
+      // 目标目录尚不存在 → 该位置下没有任何文件，视为全部「未存在」
+      if (!String(e?.message || e).includes('找不到目录')) throw e
+    }
+    const results = names.map((n) => ({ name: String(n), exists: existing.has(coreCheckKey(n)) }))
+    res.json({ code: 200, message: 'success', data: { results } })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
+// ---- 123 盘 strm 管理系统 ---------------------------------------------------
+// 目标：选 123 源目录/单文件 → 递归扫描 → 生成 .strm → 上传到多个目标挂载。
+// strm 内容放自建接口 /api/stream/resolve（接口间接层，形态 B：反向代理流，
+// 隐藏真实 123 直链，代价是耗本服务流量）。接口须返回媒体流，不能返回 JSON。
+
+const STRM_VIDEO_EXTS = new Set([
+  '.mkv', '.mp4', '.ts', '.avi', '.mov', '.wmv', '.flv', '.m4v',
+  '.webm', '.mpg', '.mpeg', '.rmvb', '.rm', '.iso',
+])
+
+function isVideoName(name) {
+  const i = String(name).lastIndexOf('.')
+  if (i < 0) return false
+  return STRM_VIDEO_EXTS.has(String(name).slice(i).toLowerCase())
+}
+
+// strm 内容里的签名：对源文件路径做 HMAC-SHA256，取前 16 位十六进制
+function strmSign(filePath) {
+  return crypto.createHmac('sha256', STRM_SIGN_SECRET).update(String(filePath)).digest('hex').slice(0, 16)
+}
+
+function strmUrl(filePath) {
+  return `${STRM_PUBLIC_BASE}/api/stream/resolve?path=${encodeURIComponent(filePath)}&sign=${strmSign(filePath)}`
+}
+
+// 递归列目录（经 OpenList），返回所有文件（含路径），目录入栈继续遍历
+async function listDirRecursive(dir) {
+  const out = []
+  const stack = [dir]
+  const GUARD = 5000
+  let steps = 0
+  while (stack.length) {
+    if (++steps > GUARD) throw new Error(`目录过大，递归已超过 ${GUARD} 层/次上限`)
+    const cur = stack.pop()
+    const { json } = await olJson('/api/fs/list', { path: cur, page: 1, per_page: 0, refresh: false })
+    if (json.code !== 200) throw new Error(json.message || `列出目录失败：${cur}`)
+    for (const it of json.data?.content || []) {
+      const p = joinPath(cur, it.name)
+      if (it.is_dir) stack.push(p)
+      else out.push({ path: p, name: it.name, size: Number(it.size) || 0 })
+    }
+  }
+  return out
+}
+
+async function runPool(items, limit, worker) {
+  let cursor = 0
+  const size = Math.max(1, Math.min(limit, items.length))
+  const runners = Array.from({ length: size }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++
+      await worker(items[idx], idx)
+    }
+  })
+  await Promise.all(runners)
+}
+
+const strmJobs = new Map()
+
+async function runStrmJob(job, { sources, dstDirs }) {
+  try {
+    // 1. 递归扫描源，收集待生成文件及其「目标内相对目录」
+    job.phase = 'scan'
+    job.message = '正在递归扫描源目录…'
+    const files = [] // { src, name, relDir }
+    for (const src of sources) {
+      if (src.isDir) {
+        const found = await listDirRecursive(src.path)
+        const base = String(src.path).replace(/\/+$/, '')
+        // 目录源：在目标目录下新建与源目录同名的子目录，strm 全部放进去
+        const dirName = baseName(base)
+        for (const f of found) {
+          if (!isVideoName(f.name)) continue
+          // 源目录下的相对子目录：/a/b/c.mkv 相对 /a/b -> 'b'；再拼上源目录名
+          const sub = parentDir(f.path).slice(base.length).replace(/^\/+/, '')
+          const relDir = sub ? joinPath(dirName, sub) : dirName
+          files.push({ src: f.path, name: f.name, relDir })
+        }
+      } else {
+        if (isVideoName(src.path)) files.push({ src: src.path, name: baseName(src.path), relDir: '' })
+      }
+    }
+
+    // 2. 组装任务：每个文件 × 每个目标目录
+    const targets = []
+    for (const f of files) {
+      for (const dst of dstDirs) {
+        const strmName = f.name.replace(/\.[^.]+$/, '') + '.strm'
+        const dir = f.relDir ? joinPath(dst, f.relDir) : dst
+        targets.push({ src: f.src, dst: joinPath(dir, strmName) })
+      }
+    }
+
+    job.total = targets.length
+    job.message = `共 ${files.length} 个源文件 × ${dstDirs.length} 个目标 = ${targets.length} 个 strm`
+    if (!targets.length) {
+      job.state = 'done'
+      job.phase = 'done'
+      job.message = '未发现可生成的视频文件'
+      return
+    }
+
+    // 3. 逐项生成并上传（并发限 8）
+    job.phase = 'generate'
+    await runPool(targets, 8, async (t) => {
+      try {
+        const body = Buffer.from(strmUrl(t.src) + '\n', 'utf-8')
+        const { status, json } = await olPut(t.dst, body)
+        if (status >= 400 || (json && json.code && json.code !== 200)) {
+          throw new Error((json && json.message) || `写入失败（HTTP ${status}）`)
+        }
+        job.created += 1
+      } catch (e) {
+        if (job.errors.length < 500) job.errors.push({ name: t.dst, message: String(e?.message || e) })
+      } finally {
+        job.done += 1
+        job.message = `已处理 ${job.done}/${job.total}`
+      }
+    })
+
+    job.state = 'done'
+    job.phase = 'done'
+    job.message = `完成：成功 ${job.created}/${job.total}${job.errors.length ? `，失败 ${job.errors.length}` : ''}`
+  } catch (e) {
+    job.state = 'error'
+    job.message = String(e?.message || e)
+  }
+}
+
+// 扫描预览：递归列出源目录下所有视频文件
+app.post('/api/strm/scan', async (req, res) => {
+  const dir = String(req.body?.dir || '')
+  if (!dir) return fail(res, new Error('请提供源目录'), 400)
+  try {
+    const found = await listDirRecursive(dir)
+    const files = found.filter((f) => isVideoName(f.name))
+    res.json({ code: 200, message: 'success', data: { total: files.length, files } })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
+// 生成 strm：异步任务，返回 jobId 供轮询
+app.post('/api/strm/generate', async (req, res) => {
+  const { sources, dstDirs } = req.body || {}
+  if (!Array.isArray(sources) || !sources.length) return fail(res, new Error('请选择要生成的源目录或文件'), 400)
+  if (!Array.isArray(dstDirs) || !dstDirs.length) return fail(res, new Error('请至少选择一个目标目录'), 400)
+  const id = crypto.randomUUID()
+  const job = {
+    state: 'running',
+    phase: 'scan',
+    done: 0,
+    total: 0,
+    created: 0,
+    message: '',
+    errors: [],
+  }
+  strmJobs.set(id, job)
+  void runStrmJob(job, { sources, dstDirs })
+  res.json({ code: 200, message: 'success', data: { jobId: id } })
+})
+
+app.get('/api/strm/job/:id', (req, res) => {
+  const job = strmJobs.get(req.params.id)
+  if (!job) return fail(res, new Error('任务不存在'), 404)
+  res.json({ code: 200, message: 'success', data: job })
+})
+
+// 接口间接层（形态 A）：取最新 123 直链后 302 跳转，由客户端直连 123。
+// 本服务只回跳转、不转发媒体流，因此不承担播放流量；strm 只认本接口地址，
+// 123 鉴权/签名变化时无需重刷 strm。
+// 硬约束：必须返回 302 或媒体流（Emby 客户端只认能直接播的响应，不能返回 JSON）。
+app.get('/api/stream/resolve', async (req, res) => {
+  const filePath = String(req.query.path || '')
+  const sign = String(req.query.sign || '')
+  if (!filePath) return fail(res, new Error('path required'), 400)
+  if (sign !== strmSign(filePath)) return fail(res, new Error('签名无效'), 403)
+  try {
+    const realUrl = await pan123DirectLink(filePath)
+    res.redirect(302, realUrl)
   } catch (e) {
     fail(res, e)
   }
@@ -697,6 +1357,316 @@ app.post('/api/sftp/md5', async (req, res) => {
   } catch (e) {
     fail(res, e)
   }
+})
+
+// ---- SFTP(feral) → S3/R2：在源服务器本机用 rclone 直传 -----------------------
+// 背景：OpenList 的 fs/copy 跨协议（SFTP→S3）无法服务端直传，只能经 OpenList 所在
+// VPS 中转。此处在 feral 本机安装 rclone，凭 OpenList 里目标 S3 挂载的参数生成一个
+// 专用 remote（不污染用户已有 rclone 配置），再通过现有 ssh2 通道执行 rclone
+// copy/move，数据 feral → R2 直连，不经 VPS、不经浏览器。
+
+const rcloneJobs = new Map()
+const RCLONE_REMOTE = 'wdm_r2'
+
+const normMount = (p) => String(p).replace(/\/+$/, '') || '/'
+
+// 读取目标挂载（driver=S3）的 S3 参数
+async function s3CredsForMount(mountPath) {
+  const { json } = await olGetJson('/api/admin/storage/list')
+  const rec = (json.data?.content || []).find(
+    (s) => s.driver === 'S3' && normMount(s.mount_path) === normMount(mountPath),
+  )
+  if (!rec) throw new Error(`目标挂载「${mountPath}」不是 S3 驱动`)
+  let addition = {}
+  try {
+    addition = JSON.parse(rec.addition || '{}')
+  } catch {
+    /* ignore */
+  }
+  const { endpoint, bucket, region, access_key_id, secret_access_key, root_folder } = addition
+  if (!endpoint || !bucket || !access_key_id || !secret_access_key) {
+    throw new Error(`挂载 ${mountPath} 缺少 S3 参数（endpoint/bucket/access_key_id/secret_access_key）`)
+  }
+  return {
+    mount: rec.mount_path,
+    endpoint,
+    bucket,
+    region: String(region || ''),
+    accessKeyId: access_key_id,
+    secretAccessKey: secret_access_key,
+    rootFolder: String(root_folder || '').replace(/^\/+|\/+$/g, ''),
+  }
+}
+
+// feral 对短时间内的多次 SSH 建连会限流：sshd 可能在发送 banner 前直接断开 TCP，
+// ssh2 会报 "Connection lost before handshake"。这类“握手前掉线”属瞬时限流，重试即可恢复。
+const isSshHandshakeDrop = (e) =>
+  /Connection lost before handshake|ECONNRESET|Timed out while waiting for handshake/i.test(
+    String(e?.message || e),
+  )
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// 单次建连（不重试）：握手成功即 resolve 出可 exec 的会话对象。
+function sshSessionOnce(params) {
+  return new Promise((resolve, reject) => {
+    const conn = new SshClient()
+    let ready = false
+    conn.on('ready', () => {
+      ready = true
+      resolve({
+        // 在会话上执行一条命令，返回退出码；timeoutMs：0=不限
+        exec(cmd, { onStdout, onStderr, timeoutMs = 0 } = {}) {
+          return new Promise((res, rej) => {
+            let timer = null
+            let done = false
+            const end = (fn, arg) => {
+              if (done) return
+              done = true
+              if (timer) clearTimeout(timer)
+              fn(arg)
+            }
+            if (timeoutMs > 0) {
+              timer = setTimeout(() => end(rej, new Error(`SSH 操作超时（${Math.round(timeoutMs / 1000)}s）`)), timeoutMs)
+            }
+            conn.exec(cmd, (e, stream) => {
+              if (e) return end(rej, e)
+              if (onStdout) stream.on('data', (d) => onStdout(d.toString()))
+              if (onStderr) stream.stderr.on('data', (d) => onStderr(d.toString()))
+              stream.on('close', (code) => end(res, code))
+            })
+          })
+        },
+        end() {
+          try {
+            conn.end()
+          } catch {
+            /* ignore */
+          }
+        },
+      })
+    })
+    conn.on('error', (e) => {
+      if (!ready) reject(e)
+    })
+    conn.connect({
+      host: params.host,
+      port: params.port,
+      username: params.username,
+      password: params.password || undefined,
+      privateKey: params.privateKey || undefined,
+      passphrase: params.passphrase || undefined,
+      readyTimeout: 25000,
+    })
+  })
+}
+
+// 与源服务器建立一条 SSH 会话：一次连接复用于多条命令。
+// 原因：feral 对短时间内的多次 SSH 建连会限流（首连OK、二连挂起），必须复用同一连接。
+// 另外对“握手前掉线”做带退避的重试（此时尚未执行任何命令，重连不会产生重复传输）。
+async function sshSession(params, { attempts = 4, delayMs = 5000 } = {}) {
+  let lastErr
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await sshSessionOnce(params)
+    } catch (e) {
+      lastErr = e
+      if (!isSshHandshakeDrop(e) || i === attempts - 1) throw e
+      await sleepMs(delayMs)
+    }
+  }
+  throw lastErr
+}
+
+// 按 endpoint 推断 rclone 的 S3 provider（R2 / COS / OSS / AWS / 其它）
+const rcloneProviderFor = (endpoint) => {
+  const e = String(endpoint).toLowerCase()
+  if (e.includes('r2.cloudflarestorage.com')) return 'Cloudflare'
+  if (e.includes('myqcloud.com')) return 'TencentCOS'
+  if (e.includes('aliyuncs.com')) return 'Alibaba'
+  if (e.includes('amazonaws.com')) return 'AWS'
+  return 'Other'
+}
+
+const rcloneConfigBody = (s3) => {
+  const lines = [
+    `[${RCLONE_REMOTE}]`,
+    'type = s3',
+    `provider = ${rcloneProviderFor(s3.endpoint)}`,
+    `access_key_id = ${s3.accessKeyId}`,
+    `secret_access_key = ${s3.secretAccessKey}`,
+    `endpoint = ${s3.endpoint}`,
+    'acl = private',
+  ]
+  if (s3.region && s3.region !== 'auto') lines.push(`region = ${s3.region}`)
+  lines.push('')
+  return lines.join('\n')
+}
+
+// 构建一次性远端脚本：确保 rclone → 写配置 → 逐项 copy/move，全部在一条 SSH exec 内完成。
+// 原因：feral 每连接只允许一次 exec，后续 exec 会静默挂起。
+function buildRcloneScript({ cred, s3, mode, names, items, dstRel }) {
+  const srcBase = String(cred.remotePath || '').replace(/\/+$/, '')
+  const verb = mode === 'move' ? 'move' : 'copy'
+  const L = []
+  L.push('set -e')
+  L.push('exec </dev/null')
+  // 1) 确保 rclone（优先 PATH，其次 ~/bin；都没有则下载安装到 ~/bin）
+  L.push(
+    'if command -v rclone >/dev/null 2>&1; then BIN="$(command -v rclone)"; ' +
+      'elif [ -x "$HOME/bin/rclone" ]; then BIN="$HOME/bin/rclone"; else',
+  )
+  L.push('  echo @install')
+  L.push('  mkdir -p "$HOME/bin" && cd "$HOME/bin"')
+  L.push(
+    '  curl --connect-timeout 15 --max-time 180 --retry 1 --retry-delay 3 -fsSL -o rclone.zip https://downloads.rclone.org/rclone-current-linux-amd64.zip',
+  )
+  L.push(
+    '  if command -v unzip >/dev/null 2>&1; then unzip -o -j rclone.zip \'*/rclone\' >/dev/null; ' +
+      'elif command -v python3 >/dev/null 2>&1; then python3 -c "import zipfile;z=zipfile.ZipFile(\'rclone.zip\');m=[n for n in z.namelist() if n.endswith(\'/rclone\')][0];open(\'rclone\',\'wb\').write(z.read(m))"; ' +
+      'else echo __NO_UNZIP__ >&2; exit 1; fi',
+  )
+  L.push('  chmod +x "$HOME/bin/rclone" && rm -f rclone.zip && BIN="$HOME/bin/rclone"')
+  L.push('fi')
+  // 2) 写配置（引号 heredoc，避免变量展开）
+  L.push('echo @config')
+  L.push('mkdir -p "$HOME/.config/rclone"')
+  L.push('cat > "$HOME/.config/rclone/wdm.conf" <<\'WDM_RCLONE_CONF\'')
+  L.push(rcloneConfigBody(s3))
+  L.push('WDM_RCLONE_CONF')
+  // 3) 逐项传输
+  L.push('echo @transfer')
+  for (const name of names) {
+    const isDir = !!items.get(name)?.is_dir
+    const src = shq(`${srcBase}/${name}`)
+    const key = [s3.bucket, s3.rootFolder, dstRel, name].filter(Boolean).join('/')
+    const dst = shq(`${RCLONE_REMOTE}:${key}`)
+    const sub = isDir ? verb : mode === 'move' ? 'moveto' : 'copyto'
+    L.push(`echo @file ${name}`)
+    L.push(
+      `"$BIN" ${sub} --config "$HOME/.config/rclone/wdm.conf" --s3-no-check-bucket --s3-disable-checksum --stats 3s --stats-one-line -v ${src} ${dst}`,
+    )
+  }
+  L.push('echo @done')
+  return L.join('\n')
+}
+
+// rclone 进度：解析脚本的阶段标记与 `--stats-one-line` 的百分比
+function rcloneProgressSink(job) {
+  let buf = ''
+  let current = ''
+  const verb = () => (job.mode === 'move' ? '移动' : '复制')
+  return (chunk) => {
+    buf += chunk
+    const lines = buf.split(/\r|\n/)
+    buf = lines.pop() || ''
+    for (const line of lines) {
+      if (line.includes('@install')) {
+        job.message = '源服务器安装 rclone（下载中）…'
+        continue
+      }
+      if (line.includes('@config')) {
+        job.message = '写入 rclone 配置…'
+        continue
+      }
+      if (line.includes('@transfer')) {
+        job.message = '开始传输…'
+        continue
+      }
+      if (line.includes('@done')) {
+        job.message = '传输完成，刷新缓存…'
+        continue
+      }
+      const mf = line.match(/@file (.+)$/)
+      if (mf) {
+        current = mf[1].trim()
+        job.message = `${verb()} ${current}…`
+        continue
+      }
+      const mp = line.match(/(\d{1,3})%/)
+      if (mp && current) job.message = `${verb()} ${current} ${Math.min(100, Number(mp[1]))}%`
+    }
+  }
+}
+
+// 单引号 shell 转义
+const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
+
+async function runRcloneTransfer(job, { mode, srcDir, names, dstMount, dstDir }) {
+  const cred = await sftpCredsForPath(srcDir) // remotePath 即 feral 上的源目录
+  const s3 = await s3CredsForMount(dstMount)
+
+  // 源目录清单：判定每个名字是文件还是目录
+  const { json } = await olJson('/api/fs/list', { path: srcDir, page: 1, per_page: 0, refresh: false })
+  const items = new Map((json.data?.content || []).map((i) => [i.name, i]))
+
+  const dstRel = String(dstDir).slice(normMount(s3.mount).replace(/\/+$/, '').length).replace(/^\/+/, '')
+  const script = buildRcloneScript({ cred, s3, mode, names, items, dstRel })
+
+  // 一次 SSH 连接、一次 exec 跑完整条链路（feral 每连接只允许一次 exec）
+  job.message = '连接源服务器…'
+  const session = await sshSession(cred)
+  try {
+    const sink = rcloneProgressSink(job)
+    const code = await session.exec(script, { onStdout: sink, onStderr: sink, timeoutMs: 0 })
+    if (code !== 0) throw new Error(`源服务器 rclone 传输失败（退出码 ${code}）`)
+  } finally {
+    session.end()
+  }
+
+  // 直传绕过 OpenList 写入流，需刷新目录缓存
+  job.message = '刷新目录缓存…'
+  try {
+    await olJson('/api/fs/list', { path: dstDir, page: 1, per_page: 0, refresh: true })
+    if (mode === 'move') await olJson('/api/fs/list', { path: srcDir, page: 1, per_page: 0, refresh: true })
+  } catch {
+    /* ignore */
+  }
+  job.state = 'done'
+  job.progress = names.length
+  job.message = `完成：${names.length} 项`
+}
+
+app.post('/api/rclone/setup', async (req, res) => {
+  const { src_dir: srcDir, dst_mount: dstMount } = req.body || {}
+  if (!srcDir || !dstMount) return fail(res, new Error('参数不完整'), 400)
+  let session
+  try {
+    const cred = await sftpCredsForPath(srcDir)
+    const s3 = await s3CredsForMount(dstMount)
+    // names 为空：脚本只做「确保 rclone + 写配置」，不做传输
+    const script = buildRcloneScript({ cred, s3, mode: 'copy', names: [], items: new Map(), dstRel: '' })
+    session = await sshSession(cred)
+    const code = await session.exec(script, { timeoutMs: 600000 })
+    if (code !== 0) throw new Error(`初始化失败（退出码 ${code}）`)
+    res.json({ code: 200, message: 'success', data: { remote: RCLONE_REMOTE } })
+  } catch (e) {
+    fail(res, e)
+  } finally {
+    session?.end()
+  }
+})
+
+app.post('/api/rclone/transfer', async (req, res) => {
+  const { mode, src_dir: srcDir, dst_dir: dstDir, dst_mount: dstMount, names } = req.body || {}
+  if (mode !== 'copy' && mode !== 'move') return fail(res, new Error('mode 必须是 copy 或 move'), 400)
+  if (!srcDir || !dstDir || !dstMount || !Array.isArray(names) || !names.length) {
+    return fail(res, new Error('参数不完整'), 400)
+  }
+  const jobId = crypto.randomUUID()
+  const job = { state: 'running', mode, progress: 0, done: 0, total: names.length, message: '准备中…', error: '' }
+  rcloneJobs.set(jobId, job)
+  runRcloneTransfer(job, { mode, srcDir, names, dstMount, dstDir: dstDir || '/' }).catch((e) => {
+    job.state = 'error'
+    job.error = String(e?.message || e)
+    job.message = job.error
+  })
+  res.json({ code: 200, message: 'success', data: { jobId } })
+})
+
+app.get('/api/rclone/job/:id', (req, res) => {
+  const job = rcloneJobs.get(req.params.id)
+  if (!job) return fail(res, new Error('任务不存在或已过期'), 404)
+  res.json({ code: 200, message: 'success', data: job })
 })
 
 // ---- SFTP 挂载：后台定期扫描视频文件并计算 MD5（写入旁支 .md5 缓存） ------------
@@ -903,6 +1873,462 @@ app.post('/api/sftp/md5/scan', async (_req, res) => {
   void runMd5Scan()
 })
 
+// ---- PanSou 资源追新 -------------------------------------------------------
+// 参考 ai-emby 的「资源追新」：连接外部 PanSou 服务，做关键词搜索、订阅作品、定时搜索、资源索引。
+// 无数据库，配置与数据持久化到 data/pansou.json。
+
+const PANSOU_FILE = path.join(ROOT, 'data', 'pansou.json')
+
+// 云端类型（对应 PanSou 的 cloud_types 取值）
+const PANSOU_CLOUDS = {
+  mobile: '移动云盘',
+  115: '115',
+  quark: '夸克',
+  guangya: '光鸭',
+  aliyun: '阿里云盘',
+  baidu: '百度网盘',
+  tianyi: '天翼云盘',
+  uc: 'UC',
+  123: '123 云盘',
+  pikpak: 'PikPak',
+  xunlei: '迅雷',
+}
+const PANSOU_SOURCES = { all: '全部', plugin: '搜索插件', tg: 'Telegram 频道' }
+const PANSOU_STATUSES = ['new', 'seen', 'ignored']
+
+const defaultPansouConfig = () => ({
+  settings: { url: '', token: '', username: '', password: '', enabled: false },
+  subscriptions: [],
+  resources: [],
+})
+
+function loadPansouConfig() {
+  const base = defaultPansouConfig()
+  try {
+    const parsed = JSON.parse(fs.readFileSync(PANSOU_FILE, 'utf8'))
+    return {
+      settings: { ...base.settings, ...(parsed.settings || {}) },
+      subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+      resources: Array.isArray(parsed.resources) ? parsed.resources : [],
+    }
+  } catch {
+    return base
+  }
+}
+
+function savePansouConfig(cfg) {
+  fs.mkdirSync(path.dirname(PANSOU_FILE), { recursive: true })
+  fs.writeFileSync(PANSOU_FILE, JSON.stringify(cfg, null, 2), 'utf8')
+}
+
+// 规范化 PanSou 地址：去尾部 /api/search、/api，仅允许 http/https，禁止含账号/查询/锚点
+function normalizePansouUrl(input) {
+  let url = String(input || '').trim()
+  if (!url) return ''
+  url = url.replace(/\/+$/, '')
+  url = url.replace(/\/api\/search$/i, '')
+  url = url.replace(/\/api$/i, '')
+  url = url.replace(/\/+$/, '')
+  let parsed
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new Error(`盘搜地址无效：${input}`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('盘搜地址必须以 http:// 或 https:// 开头')
+  if (parsed.username || parsed.password) throw new Error('盘搜地址不能包含账号或密码')
+  if (parsed.search || parsed.hash) throw new Error('盘搜地址不能包含查询参数或锚点')
+  return url
+}
+
+async function pansouFetch(base, method, endpoint, payload, token) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 90000)
+  try {
+    const res = await fetch(base + endpoint, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: payload === undefined || payload === null ? undefined : JSON.stringify(payload),
+      signal: controller.signal,
+    })
+    if (res.status === 401 || res.status === 403) throw new Error('PanSou 认证失败，请检查令牌或账号密码')
+    const text = await res.text()
+    let json
+    try {
+      json = JSON.parse(text)
+    } catch {
+      throw new Error(`PanSou 返回内容不是合法 JSON（HTTP ${res.status}）`)
+    }
+    if (!res.ok) throw new Error(json.message || json.error || `PanSou 请求失败（HTTP ${res.status}）`)
+    if (json.error) throw new Error(String(json.error))
+    if (json.code !== undefined && json.code !== 0) throw new Error(json.message || 'PanSou 返回错误')
+    return json
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('PanSou 请求超时（90 秒）')
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function pansouResolveToken(settings) {
+  if (settings.username && settings.password) {
+    const json = await pansouFetch(settings.url, 'POST', '/api/auth/login', { username: settings.username, password: settings.password }, '')
+    const token = json.token || json.data?.token
+    if (!token) throw new Error('PanSou 登录未返回令牌')
+    return token
+  }
+  return String(settings.token || '').replace(/^Bearer\s+/i, '').trim()
+}
+
+async function pansouRequest(method, endpoint, payload) {
+  const { settings } = loadPansouConfig()
+  if (!settings.url) throw new Error('尚未配置 PanSou 服务地址，请先在「盘搜设置」中填写')
+  const token = await pansouResolveToken(settings)
+  return pansouFetch(settings.url, method, endpoint, payload, token)
+}
+
+async function pansouSearch({ query, source, cloudTypes, include, exclude }) {
+  const payload = {
+    kw: query,
+    res: 'merge',
+    src: source || 'all',
+    cloud_types: Array.isArray(cloudTypes) ? cloudTypes : [],
+    filter: { include: include || [], exclude: exclude || [] },
+    conc: 8,
+    refresh: true,
+  }
+  let json = await pansouRequest('POST', '/api/search', payload)
+  let data = json.data || {}
+  // 无结果且非 tg 来源时，等待 8 秒后用 refresh:false 重试（给插件抓取时间）
+  if (Number(data.total || 0) === 0 && (source || 'all') !== 'tg') {
+    await new Promise((r) => setTimeout(r, 8000))
+    json = await pansouRequest('POST', '/api/search', { ...payload, refresh: false })
+    data = json.data || {}
+  }
+  const byType = data.merged_by_type || {}
+  const seen = new Set()
+  const resources = []
+  for (const cloud of Object.keys(byType)) {
+    for (const it of byType[cloud] || []) {
+      const url = it.URL || it.url || ''
+      if (!url || seen.has(url)) continue
+      seen.add(url)
+      resources.push({
+        cloud,
+        title: it.Note || it.note || '',
+        url,
+        password: it.Password || it.password || '',
+        source: it.Source || it.source || '',
+        published: it.Datetime || it.datetime || '',
+      })
+      if (resources.length >= 1000) break
+    }
+    if (resources.length >= 1000) break
+  }
+  return { total: resources.length, resources }
+}
+
+// 全局运行状态（手动/定时搜索共用一把锁）
+const pansouState = { running: false, current: null, lastResult: null }
+
+async function pansouRunSubscription(id) {
+  const cfg = loadPansouConfig()
+  const sub = cfg.subscriptions.find((s) => s.id === id)
+  if (!sub) throw new Error('订阅不存在')
+  const result = await pansouSearch({
+    query: sub.query,
+    source: sub.source,
+    cloudTypes: sub.cloudTypes,
+    include: sub.include,
+    exclude: sub.exclude,
+  })
+  const now = Date.now()
+  const byUrl = new Map()
+  for (const r of cfg.resources) byUrl.set(r.url, r)
+  let added = 0
+  for (const r of result.resources) {
+    const exist = byUrl.get(r.url)
+    if (exist) {
+      exist.title = r.title || exist.title
+      exist.password = r.password || exist.password
+      exist.published = r.published || exist.published
+      exist.updated = now
+    } else {
+      const rec = {
+        id: crypto.randomUUID(),
+        subscriptionId: sub.id,
+        subscriptionTitle: sub.title,
+        cloud: r.cloud,
+        title: r.title,
+        url: r.url,
+        password: r.password,
+        source: r.source,
+        published: r.published,
+        status: 'new',
+        firstSeen: now,
+        updated: now,
+      }
+      cfg.resources.push(rec)
+      byUrl.set(r.url, rec)
+      added++
+    }
+  }
+  if (cfg.resources.length > 5000) {
+    cfg.resources.sort((a, b) => (b.updated || 0) - (a.updated || 0))
+    cfg.resources = cfg.resources.slice(0, 5000)
+  }
+  const target = cfg.subscriptions.find((s) => s.id === id)
+  if (target) {
+    target.lastRun = new Date().toISOString()
+    target.lastStatus = 'ok'
+    target.lastCount = added
+  }
+  savePansouConfig(cfg)
+  return { added, total: result.resources.length }
+}
+
+async function pansouRunLocked(id) {
+  if (pansouState.running) throw new Error('已有订阅正在搜索中，请稍候')
+  pansouState.running = true
+  pansouState.current = id
+  try {
+    pansouState.lastResult = await pansouRunSubscription(id)
+    return pansouState.lastResult
+  } catch (e) {
+    pansouState.lastResult = { error: e.message }
+    throw e
+  } finally {
+    pansouState.running = false
+    pansouState.current = null
+  }
+}
+
+// ---- PanSou 路由 ----
+
+app.get('/api/pansou/settings', (_req, res) => {
+  const { settings } = loadPansouConfig()
+  res.json({
+    code: 200,
+    message: 'success',
+    data: {
+      settings,
+      cloudTypes: PANSOU_CLOUDS,
+      sources: PANSOU_SOURCES,
+      state: { running: pansouState.running, current: pansouState.current },
+    },
+  })
+})
+
+app.put('/api/pansou/settings', (req, res) => {
+  try {
+    const cfg = loadPansouConfig()
+    const old = cfg.settings
+    const body = req.body || {}
+    const url = typeof body.url === 'string' ? normalizePansouUrl(body.url) : old.url
+    const username = typeof body.username === 'string' ? body.username.trim() : old.username
+    let token = old.token
+    let password = old.password
+    if (body.clearCredentials) {
+      token = ''
+      password = ''
+    }
+    // 换了地址且未显式清凭据 → 清空旧凭据，避免串号
+    if (url !== old.url) {
+      token = ''
+      password = ''
+    }
+    if (typeof body.token === 'string' && body.token.trim()) token = body.token.trim().replace(/^Bearer\s+/i, '')
+    if (typeof body.password === 'string' && body.password) password = body.password
+    // 账号变了但未提供新密码 → 清空旧密码
+    if (username !== old.username && !(typeof body.password === 'string' && body.password)) password = ''
+    cfg.settings = { url, token, username, password, enabled: !!body.enabled }
+    savePansouConfig(cfg)
+    res.json({ code: 200, message: 'success', data: cfg.settings })
+  } catch (e) {
+    fail(res, e, 400)
+  }
+})
+
+app.post('/api/pansou/connect', async (_req, res) => {
+  try {
+    const json = await pansouRequest('GET', '/api/health', undefined)
+    res.json({ code: 200, message: '连接成功', data: json })
+  } catch (e) {
+    fail(res, e, 502)
+  }
+})
+
+app.post('/api/pansou/search', async (req, res) => {
+  try {
+    const body = req.body || {}
+    const query = String(body.query || '').trim()
+    if (!query) return fail(res, new Error('请输入搜索关键词'), 400)
+    const result = await pansouSearch({
+      query,
+      source: body.source,
+      cloudTypes: body.cloudTypes,
+      include: body.include,
+      exclude: body.exclude,
+    })
+    res.json({ code: 200, message: 'success', data: result })
+  } catch (e) {
+    fail(res, e, 502)
+  }
+})
+
+app.get('/api/pansou/state', (_req, res) => {
+  res.json({ code: 200, message: 'success', data: pansouState })
+})
+
+app.get('/api/pansou/subscriptions', (_req, res) => {
+  const cfg = loadPansouConfig()
+  res.json({ code: 200, message: 'success', data: cfg.subscriptions })
+})
+
+app.post('/api/pansou/subscriptions', (req, res) => {
+  try {
+    const cfg = loadPansouConfig()
+    const body = req.body || {}
+    const query = String(body.query || '').trim()
+    if (!query) return fail(res, new Error('订阅关键词不能为空'), 400)
+    const sub = {
+      id: crypto.randomUUID(),
+      title: String(body.title || query).trim(),
+      query,
+      source: body.source || 'all',
+      cloudTypes: Array.isArray(body.cloudTypes) ? body.cloudTypes : [],
+      include: Array.isArray(body.include) ? body.include : [],
+      exclude: Array.isArray(body.exclude) ? body.exclude : [],
+      enabled: body.enabled !== false,
+      intervalMinutes: Number(body.intervalMinutes) > 0 ? Number(body.intervalMinutes) : 1440,
+      lastRun: '',
+      lastStatus: 'idle',
+      lastCount: 0,
+    }
+    cfg.subscriptions.push(sub)
+    savePansouConfig(cfg)
+    res.json({ code: 200, message: 'success', data: sub })
+  } catch (e) {
+    fail(res, e, 400)
+  }
+})
+
+app.put('/api/pansou/subscriptions/:id', (req, res) => {
+  try {
+    const cfg = loadPansouConfig()
+    const sub = cfg.subscriptions.find((s) => s.id === req.params.id)
+    if (!sub) return fail(res, new Error('订阅不存在'), 404)
+    const body = req.body || {}
+    if (typeof body.title === 'string' && body.title.trim()) sub.title = body.title.trim()
+    if (typeof body.query === 'string' && body.query.trim()) sub.query = body.query.trim()
+    if (typeof body.source === 'string') sub.source = body.source
+    if (Array.isArray(body.cloudTypes)) sub.cloudTypes = body.cloudTypes
+    if (Array.isArray(body.include)) sub.include = body.include
+    if (Array.isArray(body.exclude)) sub.exclude = body.exclude
+    if (typeof body.enabled === 'boolean') sub.enabled = body.enabled
+    if (Number(body.intervalMinutes) > 0) sub.intervalMinutes = Number(body.intervalMinutes)
+    savePansouConfig(cfg)
+    res.json({ code: 200, message: 'success', data: sub })
+  } catch (e) {
+    fail(res, e, 400)
+  }
+})
+
+app.delete('/api/pansou/subscriptions/:id', (req, res) => {
+  const cfg = loadPansouConfig()
+  const before = cfg.subscriptions.length
+  cfg.subscriptions = cfg.subscriptions.filter((s) => s.id !== req.params.id)
+  if (cfg.subscriptions.length === before) return fail(res, new Error('订阅不存在'), 404)
+  savePansouConfig(cfg)
+  res.json({ code: 200, message: 'success' })
+})
+
+app.post('/api/pansou/subscriptions/:id/run', (req, res) => {
+  if (pansouState.running) return fail(res, new Error('已有订阅正在搜索中，请稍候'), 409)
+  const cfg = loadPansouConfig()
+  if (!cfg.subscriptions.some((s) => s.id === req.params.id)) return fail(res, new Error('订阅不存在'), 404)
+  res.json({ code: 200, message: '已开始搜索', data: { running: true } })
+  void pansouRunLocked(req.params.id).catch(() => {})
+})
+
+app.get('/api/pansou/resources', (req, res) => {
+  const cfg = loadPansouConfig()
+  const page = Math.max(1, Number(req.query.page) || 1)
+  const pageSize = Math.min(200, Math.max(1, Number(req.query.pageSize) || 50))
+  const { status, subscription, q } = req.query
+  let list = cfg.resources.slice()
+  if (status && status !== 'all') list = list.filter((r) => r.status === status)
+  if (subscription) list = list.filter((r) => r.subscriptionId === subscription)
+  if (q) {
+    const kw = String(q).toLowerCase()
+    list = list.filter((r) => String(r.title || '').toLowerCase().includes(kw) || String(r.url || '').toLowerCase().includes(kw))
+  }
+  list.sort((a, b) => (b.updated || 0) - (a.updated || 0))
+  const total = list.length
+  const start = (page - 1) * pageSize
+  const content = list.slice(start, start + pageSize)
+  res.json({ code: 200, message: 'success', data: { content, total, page, pageSize } })
+})
+
+app.put('/api/pansou/resources/:id', (req, res) => {
+  try {
+    const cfg = loadPansouConfig()
+    const rec = cfg.resources.find((r) => r.id === req.params.id)
+    if (!rec) return fail(res, new Error('资源不存在'), 404)
+    const status = req.body?.status
+    if (PANSOU_STATUSES.includes(status)) {
+      rec.status = status
+      rec.updated = Date.now()
+    }
+    savePansouConfig(cfg)
+    res.json({ code: 200, message: 'success', data: rec })
+  } catch (e) {
+    fail(res, e, 400)
+  }
+})
+
+app.delete('/api/pansou/resources/:id', (req, res) => {
+  const cfg = loadPansouConfig()
+  const before = cfg.resources.length
+  cfg.resources = cfg.resources.filter((r) => r.id !== req.params.id)
+  if (cfg.resources.length === before) return fail(res, new Error('资源不存在'), 404)
+  savePansouConfig(cfg)
+  res.json({ code: 200, message: 'success' })
+})
+
+// 定时搜索：每分钟检查一次到期订阅
+async function pansouSchedulerTick() {
+  if (pansouState.running) return
+  const cfg = loadPansouConfig()
+  if (!cfg.settings.enabled || !cfg.settings.url) return
+  const now = Date.now()
+  const due = cfg.subscriptions.filter((s) => {
+    if (!s.enabled) return false
+    const interval = Math.max(5, Number(s.intervalMinutes) || 1440) * 60 * 1000
+    const last = s.lastRun ? Date.parse(s.lastRun) : 0
+    return now - last >= interval
+  })
+  for (const sub of due) {
+    try {
+      await pansouRunLocked(sub.id)
+    } catch {
+      const c2 = loadPansouConfig()
+      const s2 = c2.subscriptions.find((s) => s.id === sub.id)
+      if (s2) {
+        s2.lastRun = new Date().toISOString()
+        s2.lastStatus = 'error'
+        s2.lastCount = 0
+      }
+      savePansouConfig(c2)
+    }
+  }
+}
+setInterval(() => void pansouSchedulerTick(), 60 * 1000)
+
 // ---- 生产环境托管前端静态资源 --------------------------------------------
 
 const distDir = path.resolve(__dirname, '../dist')
@@ -913,5 +2339,5 @@ if (fs.existsSync(distDir)) {
 
 app.listen(PORT, () => {
   console.log(`[web-disk-managerment] server on http://127.0.0.1:${PORT}`)
-  console.log(`[web-disk-managerment] env=${NODE_ENV} OpenList -> ${OPENLIST_URL} (token: ${TOKEN ? 'set' : 'empty'})`)
+  console.log(`[web-disk-managerment] env=${NODE_ENV} OpenList -> ${OPENLIST_URL} (token: ${TOKEN ? 'set' : 'empty'})${OPENLIST_ORIGIN ? ` | 直连源站 ${OPENLIST_ORIGIN}${OPENLIST_HOST ? ` (Host: ${OPENLIST_HOST})` : ''}` : ''}`)
 })

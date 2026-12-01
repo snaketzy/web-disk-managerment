@@ -1,11 +1,29 @@
 import { useState } from 'react'
 import MountManager from './components/MountManager'
 import Panel from './components/Panel'
+import ResourceManager from './components/ResourceManager'
+import StrmManager from './components/StrmManager'
 import TaskBar from './components/TaskBar'
 import { useGetConfigQuery } from './features/fs/api'
 import { PromptProvider } from './ui/PromptDialog'
 
-type View = 'files' | 'mounts'
+type View = 'resources' | 'files' | 'mounts' | 'strm'
+
+/** 底部功能条（类似 Total Commander 的功能键按钮行） */
+const FN_KEYS: { key: string; label: string }[] = [
+  { key: 'F2', label: '重命名' },
+  { key: 'F3', label: '刷新' },
+  { key: 'F5', label: '复制' },
+  { key: 'F6', label: '移动' },
+  { key: 'F7', label: '新建目录' },
+  { key: 'F8', label: '删除' },
+  { key: 'Tab', label: '切换面板' },
+]
+
+/** 点击功能条按钮 → 模拟对应快捷键，复用面板既有的键盘处理逻辑 */
+function pressShortcut(key: string) {
+  window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+}
 
 export default function App() {
   const { data: config } = useGetConfigQuery()
@@ -18,6 +36,12 @@ export default function App() {
           <span className="brand">Web Disk Manager</span>
           <nav className="app-tabs">
             <button
+              className={`tab${view === 'resources' ? ' tab-active' : ''}`}
+              onClick={() => setView('resources')}
+            >
+              资源管理
+            </button>
+            <button
               className={`tab${view === 'files' ? ' tab-active' : ''}`}
               onClick={() => setView('files')}
             >
@@ -29,30 +53,42 @@ export default function App() {
             >
               挂载管理
             </button>
+            <button
+              className={`tab${view === 'strm' ? ' tab-active' : ''}`}
+              onClick={() => setView('strm')}
+            >
+              123盘strm管理系统
+            </button>
           </nav>
-          <button className="mount-entry-btn" onClick={() => setView('mounts')}>
-            挂载 COS / R2 / 网盘
-          </button>
           <span className="app-hint">
             {config ? `OpenList: ${config.openlistUrl}${config.hasToken ? '' : '（未配置令牌）'}` : ''}
           </span>
-          {view === 'files' && (
-            <span className="app-keys">
-              F2 重命名 · F3 刷新 · F5 复制 · F6 移动 · F7 新建目录 · F8 删除 · Tab 切换面板
-            </span>
-          )}
         </header>
         <main className="panes">
-          {view === 'files' ? (
+          {view === 'resources' ? (
+            <ResourceManager />
+          ) : view === 'files' ? (
             <>
               <Panel side="left" />
               <Panel side="right" />
             </>
-          ) : (
+          ) : view === 'mounts' ? (
             <MountManager />
+          ) : (
+            <StrmManager />
           )}
         </main>
         <TaskBar />
+        {view === 'files' && (
+          <div className="fnbar">
+            {FN_KEYS.map((k) => (
+              <button key={k.key} className="fnbtn" onClick={() => pressShortcut(k.key)}>
+                <span className="fnbtn-key">{k.key}</span>
+                <span className="fnbtn-label">{k.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </PromptProvider>
   )

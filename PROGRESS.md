@@ -74,6 +74,81 @@
 - 未经用户明确同意，不执行 `git commit` / `git push`。
 - 建议的检查点：本清单 5 项全部完成后，由用户确认再提交。
 
+---
+
+# 进度清单 — 远程秒传到 123（源盘 SHA1/MD5 复用）+ 前端入口
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+让「左/右栏里任意源盘的文件」能**零下载秒传到对侧 123 挂载**：
+- 源盘直接给出 SHA1（115 / 阿里云盘 / 夸克）→ 走 123 `sha1_reuse`；
+- 源盘给出 MD5（123 自身等）→ 走既有 `create`(etag=md5)；
+- 两者都没有 → 退化为经 OpenList 流式下载算 MD5（不落盘）。
+前端补一个「远程秒传」入口，接线既有后端 job 轮询。
+
+用户裁决：**跳过 189 实测，先做改动**（天翼云盘 Cookie 待以后提供再实测）。
+
+## 约定（已定）
+
+- 后端新增 `reuseWithSha1()` → `POST /upload/v2/file/sha1_reuse`，body `{ parentFileID, filename, sha1(小写), size, duplicate:2 }`，响应 `data.{reuse,fileID}`（注意 parent 键大写字 `parentFileID`，与 create 的 `parentFileId` 不同）。
+- `reuseToPan123()` 增加可选 `sha1` 参数，有则走 sha1、否则走 md5；成功后仍统一 refresh OpenList 缓存。
+- `runRemoteReuse()` 哈希优先序：`hash_info.sha1` → `hash_info.md5` → 下载算 md5。
+- 前端入口：`Panel.tsx` 工具栏「远程秒传」按钮（单文件 + 对侧为 123 Open 可用），复用 `startRemoteReuse` / `getReuseJob`（api.ts 早已定义，此前无人调用）。
+
+## 任务清单
+
+- [x] 1. 在 PROGRESS.md 登记本次任务（本段）
+- [x] 2. 后端 `server/index.mjs`：新增 `reuseWithSha1()`；`reuseToPan123()` 支持 sha1；`runRemoteReuse()` 哈希优先序
+- [x] 3. 前端 `src/components/Panel.tsx`：新增「远程秒传」按钮 + job 轮询
+- [x] 4. 验证：`node --check server/index.mjs` + `npx tsc --noEmit`
+
+## 验证记录
+
+- `node --check server/index.mjs` 通过；`npx tsc --noEmit` 退出码 0。
+- 直连 123 `POST /upload/v2/file/sha1_reuse` 冒烟（bogus sha1，仅验证契约）：
+  返回 `HTTP 200 {"code":0,"data":{"fileID":0,"reuse":false}}` —— URL 与字段名（`parentFileID/sha1/size/duplicate`）均正确，未创建任何文件。
+- 真实秒传（115 → 123）实测：源 `/115/Movies/K-19…/K-19….mkv`（33,417,620,336 B，只给 SHA1 `E5C9…3812`）。
+  - 用新代码独立实例（6188）POST `/api/reuse/remote` → `{srcPath,dstMount:"/123pan",dstDir:"/movie"}`。
+  - job：`submit`「用源盘 SHA1 提交 123 秒传…」→ `done`「123 上不存在该文件，无法秒传」约 2 秒完成，**全程零下载**（证明 SHA1 分支生效，未落 31GB MD5 下载）。
+  - 123 返回 `reuse:false`（该账户无同 SHA1 文件），故该文件当前不能秒传；需 123 里先存在同内容文件才行。未产生任何残留文件。
+- 「K-19 在 123 是否有」证实（用户要求）：
+  - 123 原始接口 `POST /upload/v2/file/sha1_reuse`（K-19 真实 SHA1+size）：`{"code":0,"data":{"fileID":0,"reuse":false}}` —— 123 服务端自己判定无匹配。
+  - 全盘扫描 `/123pan`：48,259 文件 / 42 目录，K-19 命中 **0**。
+  - 正向对照（证明接口能返回 true、不是恒 false）：用账户内 `Crash.1996` 的 md5 `db8212…6827` + size 调 `create`(etag=md5) → `reuse:true`，创建探针文件后已 `/api/fs/remove` 删除成功。
+  - 结论：K-19（冷门 4K 原盘）确实不在该 123 账户；秒传按其内容哈希匹配，命中不了。
+- 目标确认：用户目标是「秒传白拿 123 已有的热门资源」——本 SHA1 分支正好服务此目标（115 热门资源若 123 全局池已有，可零下载秒传拿到）。
+
+## 探测记录（115 文件 → 123 `sha1_reuse` 命中率）
+
+- 盘点 115 实际内容：`/115/Movies` 仅 5 部电影正片（多为冷门经典 4K/1080p 原盘），`/115/HLS` 为 13 个 `init.mp4` 碎片（833B，无意义）。故全部 5 部正片参与探测。
+- 方法：临时脚本（`/tmp/probe_reuse.mjs`）用 `.env` 的 123 开放平台凭据取 token，在 123 根建临时目录 `_reuse_probe`，逐个调用 `POST /upload/v2/file/sha1_reuse`（`parentFileID/sha1/size/duplicate:2`），记录 `reuse`，完成后清理。
+- 结果（5 部）：
+
+  | 片名 | 大小 | 结果 |
+  |---|---|---|
+  | True.Lies.1994（4K）| 52.2GB | HIT（~221ms）|
+  | Dances.With.Wolves.1990（1080p）| 13.3GB | HIT（~180ms）|
+  | U-571.2000（4K）| 38.6GB | MISS |
+  | Unforgiven.1992（4K）| 18.0GB | MISS |
+  | K-19.2002（4K）| 33.4GB | MISS |
+
+  命中 **2 / 5 = 40%**。
+- 关键结论：
+  1. **`sha1_reuse` 是 123 全局内容去重**，不是只看本账户——True Lies / Dances 在 `/123pan/movie` 里**并不存在**，却返回 `reuse:true`（说明 123 全平台池已有同哈希文件，可零下载白拿）。
+  2. **命中靠内容哈希，与文件名无关**——`/123pan/movie` 里明明有同名 `U-571…mkv`，但 115 那份字节不同（SHA1 不一致），仍 MISS。
+  3. 因此「白拿」的前提是「123 全平台已存在**完全相同字节**的文件」，冷门原盘（Unforgiven / K-19）通常没有。
+- 清理：已用 `POST /api/v1/file/trash` 删除 `_reuse_probe` 目录及其内 2 个秒传文件；并清除 root 历史遗留探针文件 `wdm_reuse_probe_1796064237987.mkv`。`/123pan` 根已恢复为 `movie / HLS / tv`。
+- 说明：115 目前仅这 5 部，无更多「热门」可测；若要更高命中率，需拿更大众的片源（同版本字节）来探测。
+- 落地：用户确认「好」后，已将命中的 `True.Lies.1994`（fileID 39699131）与 `Dances.With.Wolves.1990`（fileID 39699132）正式秒传到 `/123pan/movie`。刷新 OpenList 缓存后目录由 20 项变 22 项，两部均在列。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+- 建议的检查点：本清单 4 项全部完成后，由用户确认再提交。
+
 ## 挂载说明（OpenList 中新建 feral SFTP 存储）
 
 OpenList 后台 → 「存储」→「添加存储」：
@@ -122,4 +197,725 @@ OpenList 后台 → 「存储」→「添加存储」：
 
 - 未经用户明确同意，不执行 `git commit` / `git push`。
 - 建议的检查点：本清单 3 项全部完成后，由用户确认再提交。
+
+---
+
+# 进度清单 — 资源管理 Tab 落地 PanSou 资源追新（核心四件套）
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+参考 ai-emby 项目的「资源追新（tracking / pansou）」模块，在「资源管理」Tab 上落地 PanSou 资源追新能力。
+用户裁决范围 = **核心四件套**：①盘搜设置 ②搜索资源 ③我的订阅 ④资源索引（含订阅定时搜索、资源已读/忽略、分页筛选）。
+**不做**自动转存/入库，资源卡片仅提供「复制链接 / 打开网盘」由用户手动转存。
+
+## 约定（已定）
+
+- 进度清单路径：仓库根 `PROGRESS.md`（本文件）。
+- 后端配置文件：`data/pansou.json`（仓库根 `data/` 目录，无数据库，JSON 持久化）。结构：`{ settings, subscriptions, resources }`。
+- 后端接口前缀：`/api/pansou/*`（settings 读写 / connect / search / subscriptions CRUD+run / resources 列表+状态更新）。
+- 前端入口：`src/components/ResourceManager.tsx`（三视图：搜索资源 / 我的订阅 / 资源索引 + 盘搜设置弹窗）。
+- 云端类型映射（cloudTypes）：`mobile:移动云盘 / 115:115 / quark:夸克 / guangya:光鸭 / aliyun:阿里云盘 / baidu:百度网盘 / tianyi:天翼云盘 / uc:UC / 123:123 云盘 / pikpak:PikPak / xunlei:迅雷`。
+- 搜索来源：`all` 全部 / `plugin` 搜索插件 / `tg` Telegram 频道。
+- 资源状态：`new 未读 / seen 已读 / ignored 已忽略`。
+- 定时搜索：后端 `setInterval` 调度（每分钟检查到期订阅）；设置 `enabled=false` 时不调度。
+
+## 任务清单
+
+- [x] 1. 在 `PROGRESS.md` 登记本次「资源追新（PanSou）」任务清单与约定
+- [x] 2. 后端 `server/index.mjs`：PanSou 配置持久化（`data/pansou.json`）+ 代理接口 + 订阅定时搜索
+- [x] 3. 前端 `src/types.ts`：新增 PanSou 相关类型
+- [x] 4. 前端 `src/features/fs/api.ts`：新增 PanSou RTK Query endpoints
+- [x] 5. 前端 `src/components/ResourceManager.tsx`：三视图 UI + 盘搜设置弹窗
+- [x] 6. `src/App.tsx` 资源管理 Tab 接入 `ResourceManager`
+- [x] 7. `src/styles.css`：新增 PanSou 样式
+- [x] 8. 验证：`node --check server/index.mjs` + `npx tsc --noEmit`
+
+# 修复记录 — 跨面板「移动/复制」看似不生效
+
+- 现象：右侧面板选中文件点「移动 →」，文件未出现在左侧面板目标目录，看起来没移动。
+- 根因：OpenList 的 `fs/copy`、`fs/move` 是**异步任务**（接口立即返回 `{data:{tasks:[...]}}`，后台传输）；
+  而前端 `transfer()` 仅检查请求是否报错，且 mutation 带 `invalidatesTags:['List']` 会在**任务未完成时立即刷新列表**，
+  故源目录里文件仍在 → 造成「没移动」的错觉；真实失败/进度只显示在默认隐藏的底部 TaskBar。
+- 修复（已按用户裁决：提交即提示 + 完成自动刷新；并一并修掉「快速任务导致列表不刷新」）：
+  - `src/features/fs/api.ts`：新增 `FsMoveCopyResponse`（含 `data.tasks`），`copy`/`move` 的返回类型由 `OpResult` 改为它。
+  - `src/components/Panel.tsx` `transfer()`：提交成功后校验 `data.tasks`，
+    - 显式判断 `res.data.code !== 200`（**OpenList 业务错误也以 HTTP 200 返回**，body 里 `code!==200`，如 `"move in place"`），透出 `message`；
+    - 未创建任务时显式报错（源/目标路径无效或目标已存在同名）；
+    - 成功则 `flashReuse('已提交{移动|复制}任务（N 项），进度见底部任务栏')`；
+    - 追加 2s / 5s 两次 `invalidateTags(['List'])` 兜底刷新，覆盖「在轮询间隙内即完成的快速任务」。
+- 验证：`npx tsc --noEmit` 通过（TSC OK）；curl 实测本地 `POST /api/fs/move`（/r2→/cos）返回 HTTP 200 + `data.tasks[1]`，
+  而业务错误（同目录 move）同样返回 HTTP 200 但 `code:500`（此即老代码「无反馈」的根因）。
+- 相关观察（未改）：`mkdir/rename/remove/newFile` 等仍只判断 `'error' in res`，遇到 OpenList 业务错误同样会静默失败，后续可按需统一处理。
+- 说明：后端无改动，无需重启；长任务完成的最终刷新仍由 `TaskBar`（任务集合变化时 invalidate List）负责。
+- 备注：若浏览器仍无反馈，多是本地页面为 HMR 前的旧 bundle，硬刷新（Cmd+Shift+R）即可。
+
+# 修复记录 — 「移动失败」无原因 + 右侧面板操作箭头方向反了
+
+- 现象1：点击「移动」弹出红色「移动失败」，无任何原因信息。
+- 现象2：右侧面板底部的「复制 →」「移动 →」箭头方向反了，应指向左侧（←，因为右侧面板的对侧在左）。
+- 定位（现象1）：`transfer()` 里 `'error' in res` 分支即「XX失败」的来源；RTK Query mutation 的 `res.error` 只在
+  **HTTP 层错误 / 网络错误 / 响应非 JSON** 时出现（OpenList 的业务错误是 HTTP 200 + body `code!==200`，
+  走的是另一分支，会显示 `message`）。curl 逐项实测（本地后端 6177 → 线上 OpenList）：
+  - `POST /api/fs/move`（/123pan、/cos 等 → /115、/cos、/quark、/r2）全部 **HTTP 200 + 创建任务**；
+  - 目标 `/`（未挂载的根）返回 HTTP 200 + `code:500 "failed get dst storage: storage not found"`；
+  - 同目录返回 HTTP 200 + `code:403 "file [x] exists"`；
+  - 均不会触发「移动失败」兜底文案。
+  结论：本地 curl 无法复现该 HTTP/网络级失败；最可能是**浏览器→后端链路**问题，例如：
+  经 `wdm.laybackzzz.com`（Cloudflare Flexible）访问时，跨挂载移动大目录的 `fs/move` 请求耗时超过
+  Cloudflare 100s 上限被返回 524（HTML）→ 前端解析失败 → 兜底「移动失败」；或后端/代理瞬时断连。
+- 修复：
+  - 现象2：`src/components/Panel.tsx` 新增 `otherArrow = side === 'right' ? '←' : '→'`，
+    底部按钮改为 `复制 {otherArrow}` / `移动 {otherArrow}`。
+  - 现象1：新增 `mutationErrorText(err)`，`transfer()` 失败分支改为
+    `setError(\`${verb}失败：${mutationErrorText(res.error)}\`)`，透出
+    `HTTP <status>：<message>` / `FETCH_ERROR：<原因>` / `响应不是合法 JSON（原始状态 <n>）`，
+    符合项目规范「优先透出具体错误原因，避免模糊兜底文案」。
+- 验证：`npx tsc --noEmit` 通过（TSC_OK）。**待用户在浏览器复现该失败并回报新文案**，即可确认链路原因。
+- 清理：测试用的 `_wdm_probe_dir` 已从 /115、/123pan 删除（`_wdm_nope_zzz` 仅创建后台任务、无实体）。
+- 未改项：`mkdir/rename/remove/newFile` 仍用 `'error' in res` 兜底，未透出原因。
+- 追加（用户反馈「无任何响应」，本地 localhost:5177，既无红条也无成功提示）：
+  `transfer()` 在 `await move/copy` 期间无任何 UI 反馈，请求稍慢即表现为「点了没反应」。
+  已新增 `transferMsg` 状态：提交前显示「{移动|复制}中：正在向 OpenList 提交任务…」，`finally` 中清除；
+  渲染于 `.panel-busy`。`npx tsc --noEmit` 通过（TSC_OK）。
+  实测各挂载单层 list 延迟均 <1s（/123pan 0.88s、/123pan/movie 0.58s、/115/HLS 2.3s），
+  需用户复现观察：pending 文案是否出现/消失，以区分「请求卡住」还是「点击未触发/按钮禁用」。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+- 建议的检查点：本清单 8 项全部完成后，由用户确认再提交。
+
+---
+
+# 修复记录 — 「移动中…」提示长时间不消失（大目录同挂载移动 / Cloudflare 524）
+
+## 现象
+- 本地 localhost:5177，源 `/cos/Emby` → 目标 `/cos/Emby/电影` 点「移动」，
+  底部「移动中：正在向 OpenList 提交任务…」一直转，等很久既不成功也不报错。
+
+## 根因（已实测）
+- COS(S3) 无原生 rename，**同挂载移动 = copy + delete**；超过 5GB 触发 S3 multipart copy。
+- 实测 23GB 目录（`/cos/Emby/壮志凌云2…`）同挂载移动 **125.24s 后才被 Cloudflare 以 HTTP 524 掐断**
+  （Cloudflare 对回源请求约 100s 超时，超时返回 524 + HTML 错误页）；移动未执行、数据完整。
+- 对照：2.2GB 单文件同挂载移动 **2.47s** 返回 `data.message="Move operations completed immediately"`（同步完成，无 tasks）。
+- 前端 `await move()` 一直挂到 524 才返回，期间 pending 文案不变 → 表现为「一直转」。
+- 附带问题：`/api/fs/move` 请求走 `OPENLIST_URL=https://openlist.laybackzzz.com`（经 Cloudflare），
+  所以服务器→OpenList 的这条调用本身也被 100s 回源超时限制。
+
+## 修复
+- 前端 `src/components/Panel.tsx`：
+  - `mutationErrorText()` 新增 524 识别（「网关超时（524）…请稍后重试或分批处理」）与 HTML 错误页识别（不再把整页 HTML 当文案）。
+  - `transfer()`：识别两种成功形态——有 `data.tasks`（异步任务）/ 无 tasks 但 `data.message` 含
+    `completed immediately|success`（同步完成，提示「移动完成」）；否则显式报错。
+  - 15s 未返回时把 pending 文案升级为「目标较大，OpenList 正在执行，请耐心等待（可能 1–2 分钟）…」。
+  - 成功后立即 + 2s + 5s 三次 `invalidateTags(['List'])` 兜底刷新。
+- 后端 `server/index.mjs`（可选的源站直连，绕过 Cloudflare 100s 回源超时）：
+  - 新增 `OPENLIST_ORIGIN` / `OPENLIST_HOST` 两个可选 env。
+  - 新增 `olFetch()`：配置了 `OPENLIST_ORIGIN` 时用原生 `node:http/https` 直连源站并覆盖 `Host` 头
+    （**Node 全局 fetch 不允许改写 Host**，实测设 IP+Host 仍 404，改用 http 模块后 200）；
+    `olJson` / `olPut` / `olGetJson` / `olPostQuery` 全部改走 `olFetch`。
+  - `OPENLIST_URL` 仍为对外公开地址，用于生成浏览器可直接打开的 `raw_url`。
+  - 启动日志追加「直连源站 … (Host: …)」。
+- 配置：`.env.development` 增加 `OPENLIST_ORIGIN=http://45.32.56.92` + `OPENLIST_HOST=openlist.laybackzzz.com`；
+  `.env.example` 同步文档化。
+
+## 验证
+- `npx tsc --noEmit` 通过（TSC_OK）；`node --check server/index.mjs` 通过。
+- 直连源站冒烟：带真实 token `POST http://45.32.56.92/api/fs/list`（Host 头路由）→ `status=200 code=200 count=13`。
+- 后端改动**无热重载**，须重启 dev 后端（`npm run dev` 的 server 进程）才生效。
+
+## 生产改动（已完成，2026-12-01）
+- Vultr `45.32.56.92` 上的 Web 管理器在 `/opt/web-disk-manager`（pm2 名 `web-disk-manager`，非 git 仓库，靠 scp 部署）。
+- 部署步骤（本次实操）：
+  1. 备份 `server/index.mjs` + `.env` + `dist` → `/root/backups/wdm-pre-direct-20261201-140916.tgz`。
+  2. `scp` 本地 `server/index.mjs` → 生产；`rsync -az --delete dist/` → 生产 `dist/`。
+  3. 生产 `.env` 追加 `OPENLIST_ORIGIN=http://127.0.0.1:5244`（同机，不需要 `OPENLIST_HOST`）。
+  4. `pm2 restart web-disk-manager`；日志已打印 `| 直连源站 http://127.0.0.1:5244`。
+  5. 验证：`http://127.0.0.1:3001/api/fs/list?path=/cos` 与 `https://wdm.laybackzzz.com/api/fs/list?path=/cos` 均 `code:200`。
+- **新发现**：生产 `.env` 的 `OPENLIST_URL` 本就是 `http://127.0.0.1:5244`（不走 Cloudflare），
+  所以生产「服务器→OpenList」这段从来不受 524 影响；生产若出现 524，来源是**浏览器→Cloudflare→Nginx→Node** 这 100s 上限。
+  即：生产点击大目录移动仍可能先收到 524，但后端会继续执行至完成（刷新可见结果）。
+  彻底消除需把前端改为「后端异步 job + 轮询」形态（未做，待用户决定）。
+
+## 遗留
+- 已清理 `/cos/Emby/电影` 下的 `_wdm_probe`、`_wdm_probe2` 及验证副本 `test2.mp4`；仅剩 `test6.mp4`（2.25GB，2026-11-13 创建），由用户决定删除或挪回 `/cos`。
+
+## 重启与验证记录
+- 已 kill 旧 dev 后端（PID 63628）并用 `npm run dev:server` 重启（新进程，日志已打印
+  `| 直连源站 http://45.32.56.92 (Host: openlist.laybackzzz.com)`）；Vite(5177) 未受影响。
+- 直连写入冒烟：`POST /api/fs/copy`（/cos/test2.mp4 → /cos/Emby/电影）→
+  `{"code":200,"message":"success","data":{"message":"Copy operations completed immediately"}}`，1.07s；随后已删除该副本。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+
+---
+
+# 修复记录 — 新建文件夹/重命名弹窗无法完整输入
+
+## 现象
+- 「新建文件夹」弹窗输入框输入中文/英文时，只能留下 1 个字符（每输入一个就替换掉上一个），无法完整输入。
+
+## 根因
+- `src/ui/PromptDialog.tsx` 中「打开时聚焦并全选」的 `useEffect` 依赖数组为 `[dialog]`；而每次按键都会 `setDialog({...dialog, value})` 改变 `dialog`，导致该 effect 每字都重跑，执行 `inputRef.current.select()` 全选刚输入的文本，下一字符即替换整段。
+
+## 修复
+- 依赖数组由 `[dialog]` 改为 `[dialog?.kind]`：仅在弹窗「打开/关闭」时（kind 变化）触发一次聚焦全选，输入过程中不再重跑。
+- 文件：`src/ui/PromptDialog.tsx`；影响所有 prompt 弹窗（新建文件夹、重命名等）。`npx tsc --noEmit` 通过。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+
+---
+
+# 进度清单 — 123 云盘转存（资源追新 → 一键转存到 123）
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+在「资源管理」Tab 的 PanSou 资源卡片上提供「转存到 123」能力：
+- 阶段一（本任务重点）：**123 分享链接 → 自己的 123 盘**，用分享列表 Etag(MD5) 走既有 123 秒传链路。
+- 阶段二（后续）：**夸克 / 115 → 123**（跨盘转存，需先经 OpenList 下载源文件，再上传/秒传到 123）。
+
+## 约定（已定，方案已收敛）
+
+> 方案调整：采用「**分享列表 Etag(=MD5) → 既有秒传链路（跨账号 123 秒传）**」，
+> 复用 `.env` 里已有的 123 开放平台凭据，**无需保存 123 账号密码**（原「账号+密码」方案改为 Phase 2 备选）。
+> 夸克/115→123 跨盘转存需下载再上传，留作 Phase 2。
+
+- 进度清单路径：仓库根 `PROGRESS.md`（本文件）。
+- 后端接口前缀：`/api/pan123/*`：
+  - `POST /api/pan123/share/parse`：`{ url, password?, parentFileId? }` → 返回分享内的文件列表（含 `md5`(Etag)/`size`/`isDir`）。
+  - `POST /api/pan123/transfer`：`{ dstMount, dstDir, items:[{name,size,md5}] }` → 逐个走 `reuseToPan123` 秒传，返回每项结果。
+- 分享列表来源：123 网页端 `/b/api/share/get`（带「随机参数名=时间戳-随机数-随机数」防缓存签名）。
+- 前端入口：`src/components/ResourceManager.tsx`——资源卡片「转存到123」按钮（仅 `cloud=123` 显示）；转存目标在弹窗内选择（从 OpenList 的 `123 Open` 挂载里挑）。
+- 失败原因需透出后端具体信息。
+
+## 任务清单
+
+- [x] 1. 在 PROGRESS.md 登记本次任务（本段）
+- [x] 2. 后端 `server/index.mjs`：`/api/pan123/share/parse` + `/api/pan123/transfer`（复用 `reuseToPan123`）— `node --check` 通过
+- [x] 3. 前端 `src/types.ts` + `src/features/fs/api.ts`：新增 123 转存类型与 endpoints（`parsePan123Share` / `transferPan123Share`）
+- [x] 4. 前端 `src/components/ResourceManager.tsx`：资源卡片「转存到123」+ 转存弹窗（分享文件列表/子目录导航 + 目标选择 + 结果）
+- [x] 5. 验证：`node --check server/index.mjs` + `npx tsc --noEmit` 均通过
+
+## 验收
+
+- 资源索引 / 搜索结果中 `cloud=123` 的卡片出现「转存到123」按钮；非 123 卡片不显示。
+- 转存流程：解析分享 → 展示文件列表（可进入子目录）→ 勾选 → 选目标 123 挂载目录 → 转存 → 返回每项成功/具体失败原因。
+- `node --check` 与 `npx tsc --noEmit` 通过。
+
+## 修复记录（点击「转存到123」报错 → 返回 404 页面）
+
+- 现象：点击「转存到123」弹出错误，内容竟是 123 的一整页 404 HTML。
+- 根因：分享接口主域名应为 `www.123pan.cn`；原实现用了 `www.123pan.com`（域名已迁移，现返回 404 HTML）。
+  `parseJson` 对非 JSON 响应会返回 `{ code: status, message: 原始文本 }`，于是整页 HTML 被当成错误信息透出。
+- 修复：`PAN123_WEB_BASE` 与 `Referer` 改为 `https://www.123pan.cn/`；
+  同时移除此前猜测的「随机防缓存签名」与 `event/operateType` 冗余参数（实测非必需，与 OpenList `123_share` 驱动一致）。
+- 验证：`node --check server/index.mjs` 通过；临时起后端实例实测 `/api/pan123/share/parse`：
+  - 无效 key → `{"code":502,"message":"ShareKey格式异常"}`（纯 JSON，不再是 HTML）。
+  - 失效 key → `{"code":502,"message":"此分享不存在"}`。
+- 注意：后端改动需重启 dev 后端（`npm run dev` 的 server 进程）才生效。
+
+## 修复记录（转存弹窗无法滚动、上下被遮挡）
+
+- 根因：`.modal-overlay` 为 flex 居中且无溢出滚动，弹窗内容（长文件列表）超出视口时上下被裁掉且无法滚动。
+- 修复（`src/styles.css`）：
+  - `.modal-overlay` 去掉 `align-items/justify-content`，改为 `overflow-y:auto` + `padding`；`.modal` 加 `margin:auto`（标准写法：短内容居中、长内容可滚动）。
+  - 新增 `.pansou-list-scroll { max-height:46vh; overflow-y:auto }`，转存弹窗的文件列表独立限高滚动，标题与底部按钮常驻可见。
+- 前端 `ResourceManager.tsx`：转存弹窗文件列表加 `pansou-list-scroll`。
+- 验证：`npx tsc --noEmit` 通过；Vite HMR 自动生效（无需重启）。
+
+## 增量改动（转存弹窗新增「全选 / 取消全选」）
+
+- 需求：分享目录动辄几十项，逐项勾选太慢，需一键全选。
+- 实现（`src/components/ResourceManager.tsx`，`Transfer123Dialog`）：
+  - 新增 `selectableFiles = files.filter((f) => !f.isDir && f.md5)`——仅「非目录且 MD5 非空」的文件可秒传（目录无 MD5，不能转存）。
+  - 新增 `allSelected`（当前目录全部可转存文件均已勾选）与 `toggleSelectAll()`（全选时逐项写入，反之逐项移除）。
+  - 列表头 `pansou-list-head` 右侧加按钮，文案在「全选（N）」与「取消全选」间切换；无可转存文件时不显示。
+- 样式（`src/styles.css`）：`.pansou-list-head` 改为 `display:flex; justify-content:space-between`，按钮与「共 N 项」同行分列两侧。
+- 验证：`npx tsc --noEmit` 通过；仅前端改动，Vite HMR 自动生效。
+
+## 增量改动（转存时在目标下新建「同名目录」）
+
+- 需求：转存时希望在 123 目标目录下新建一个与分享同名的目录，把文件都放进该目录，避免散落在目标根。
+- 可行性：123 开放平台提供建目录接口 `POST https://open-api.123pan.com/upload/v1/file/mkdir`（body `{ name, parentFileId, type:1 }`，返回 `data.dirID`）；OpenList 的 `123_open` 驱动亦使用该接口，故可复用既有凭据实现。
+- 实现：
+  - 后端 `server/index.mjs`：新增 `pan123Mkdir()`；`pan123ResolveParent()` 增加 `{ create }`，缺失目录时先建再解析（建失败则重列确认，兼容「已存在」）；`reuseToPan123()` 透传 `createMissing`；`/api/pan123/transfer` 接收 `createMissing` 并转发。
+  - 前端 `src/features/fs/api.ts`：`transferPan123Share` 入参加 `createMissing?: boolean`。
+  - 前端 `src/components/ResourceManager.tsx`：新增 `sanitizeDirName()`（去路径分隔符/控制字符、收敛空白、限长 80）与 `wrapName = sanitizeDirName(shareName || item.title)`；`wrapInDir` 复选框（默认勾选）；`doTransfer` 组装 `dstDir = dstMount/[子目录]/同名目录` 并置 `createMissing = useWrap`。
+  - 样式：新增 `.pansou-check`。
+- 验证：`node --check server/index.mjs`、`npx tsc --noEmit` 均通过；重启 6177 后端（新 PID），`POST /api/pan123/transfer` 空 items 返回 `{"code":400,"message":"请选择要转存的文件"}`，路由生效。
+- 注意（已被下一段「目录名复选框」取代）：该版复选框默认勾选，取消勾选则退回「文件直接放到目标目录」。
+
+## 增量改动（目录名复选框移到名字前）
+
+- 需求：把「新建同名目录」的开关从弹窗底部移到**目录名前面**；语义改为——勾选则以该目录名新建同名目录，未勾选则以默认名新建同名目录（即无论如何都建目录，只是目录名不同）。
+- 背景：分享名（`ShareName`）为空时，弹窗顶部仅显示「共 N 项」、面包屑回退为「根目录」，资源名（`南来北往 (2024) 4K WEB-DL EDR […]`）实为分享根下的一项**目录**；其左侧原本是禁用的选择框（目录不可秒传），正好作为该开关的位置。
+- 实现（`src/components/ResourceManager.tsx`，`Transfer123Dialog`）：
+  - 移除 `wrapInDir` 与底部 `.pansou-check` 复选框；新增 `chosenDirName`（当前被勾选用于命名的目录名）。
+  - 派生：`defaultDirName = sanitizeDirName(shareName || item.title)`；`effectiveDirName = sanitizeDirName(chosenDirName) || defaultDirName`。
+  - 列表项：目录项的选择框改为「目录命名开关」（勾选即用该目录名，再次点击取消）；文件项选择框保持原「转存勾选」语义。
+  - **默认勾选**：进入分享后自动勾选「第一个目录」作为命名来源（`useEffect` 依赖 `share`）；用 `dirTouched` ref 记录用户是否手动操作过，一旦手动点击就不再自动覆盖。
+  - `doTransfer`：`dstDir = dstMount/[子目录]/effectiveDirName`，恒 `createMissing = !!effectiveDirName`（即始终建目录）。
+  - 底部提示改为「将在目标下新建目录「{effectiveDirName}」…；勾选上方某个目录名可改用该名。」
+  - 目录名反色加粗：提示中的目录名用 `<span className="pansou-dirname">` 包裹；`.pansou-dirname` 采用 `background: var(--text)`（浅底）+ `color: var(--bg-row)`（深字）+ `font-weight:700` + 圆角，随主题自动适配。
+- 验证：`npx tsc --noEmit` 通过；仅前端改动，Vite HMR 自动生效。
+
+## 增量改动（根目录「全选」复选框，递归选中目录下所有文件）
+
+- 需求：未点击「进入」时（停留在分享根目录、根下是目录而非文件），在「根目录」右侧加一个「全选」复选框，勾选后选中该目录下的所有文件（递归），便于一次性转存整剧集。
+- 实现：
+  - 后端 `server/index.mjs`：新增 `pan123ListShareAll({ shareKey, pwd })`——BFS 递归遍历根下所有目录，扁平化返回全部文件（仅文件、不含目录；`guard` 上限 500 次防死循环）。`/api/pan123/share/parse` 新增 `recursive` 入参，为真时返回扁平化的 `files`。
+  - 前端 `src/features/fs/api.ts`：`parsePan123Share` 入参加 `recursive?: boolean`。
+  - 前端 `src/components/ResourceManager.tsx`：新增 `rootAllFiles` / `rootAllSelected` / `rootAllLoading` 状态与 `toggleRootSelectAll()`——勾选时以 `recursive:true` 拉取全部分享文件（过滤有 MD5 的），全部写入 `selected`；取消时仅移除这批文件。勾选框仅在 `trail.length===0 && files.some(isDir)`（根目录且存在子目录）时显示，位于「根目录」chip 右侧。
+  - 样式 `src/styles.css`：新增 `.pansou-root-all`（行内 flex、12px、`--text-dim`、hover 变白）。
+  - **默认全选**：新增 `rootAllInitRef`，进入分享后（根目录且根下存在子目录）自动触发一次 `toggleRootSelectAll()`，即默认勾选「全选」；用 ref 保证只执行一次，已手动导航/取消后不重复覆盖。
+- 验证：`npx tsc --noEmit`、`node --check server/index.mjs` 通过；重启 6177 后端后 `POST /api/pan123/share/parse {"recursive":true}` 返回 `{"code":502,"message":"请提供 123 分享链接"}`，证明新分支生效。
+
+## 修复记录（转存全部失败：123 上找不到目录）
+
+- 现象：点击「转存」后全部 39 集均失败，错误信息为「123 上找不到目录：南来北往 (2024) 4K WEB-DL EDR […]」。
+- 根因：建目录接口 `POST /upload/v1/file/mkdir` 的父目录字段名是 **`parentId`**，而 `pan123Mkdir` 误写成 `parentFileId`，123 返回 `{"code":1,"message":"父级ID不能为空"}`；该异常又被 `pan123ResolveParent` 的 `try{}catch{}` 吞掉，重列仍找不到 → 抛出「找不到目录」。
+- 修复：`server/index.mjs` 的 `pan123Mkdir` 请求体改为 `{ name, parentId, type: 1 }`。
+- 验证：直连 123 开放平台复测——`{name, parentId:0, type:1}` → `{"code":0,"data":{"dirID":39607623}}`；重列根目录可查到该目录；随后 `POST /api/v1/file/trash {fileIds:[dirID]}` 清理成功（`code:0`）。修复后重启 6177 后端。
+- 注意：此前定位时在 123 根目录残留了一个测试目录 `南来北往 (2024) 4K WEB-DL EDR [全39集][高码率][杜比全景声][国语][简中硬字幕][213.38G]`（dirID 39723544）；它就是转存的正确目标目录，保留即可，无需删除。
+
+## 优化（转存慢 ~1 分钟 + 结果列表过高）
+
+- 转存慢根因：`/api/pan123/transfer` 逐文件调用 `reuseToPan123`，每个文件都重复「查 storage/list → 取 123 令牌 → 逐级解析父目录 → 秒传 → refresh OpenList 缓存」，39 集串行叠加导致近 1 分钟。
+- 后端优化（`server/index.mjs`）：
+  - 拆出 `prepareReuseContext()`（只解析一次挂载/令牌/父目录 fileID）与 `reuseWithContext()`（仅发单次秒传），`reuseToPan123()` 作为单文件包装保留（供 `/api/reuse/local`、`runRemoteReuse` 使用）。
+  - `/api/pan123/transfer` 改为：上下文只准备一次；文件按并发上限 6 的 worker 池处理；全部完成后统一 `refresh` 一次 OpenList 缓存（不再逐文件刷新）。准备失败则整批标记失败并透出原因。
+- 结果列表过高（前端）：
+  - `ResourceManager.tsx`：结果项从大卡片（`.pansou-card`，标题+meta 两行、长文件名换行很高）改为紧凑单行 `.pansou-result-row`（徽章 + 文件名单行省略 + 消息），并放入 `.pansou-list-scroll`（限高滚动）。
+  - `styles.css`：新增 `.pansou-result-row` / `.pansou-result-name`（flex:1 + ellipsis）/ `.pansou-result-msg`（失败用 `--danger` 红字）。
+- 验证：`node --check server/index.mjs`、`npx tsc --noEmit` 通过；已重启 6177 后端。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+- 建议的检查点：本清单 5 项全部完成后，由用户确认再提交。
+
+---
+
+# 进度清单 — feral → R2 用 rclone 直传
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+让「feral(SFTP) → R2(S3)」的复制/移动**改用 rclone**，数据在 feral 本机直推 R2，
+不经 OpenList 所在 VPS 中转、不经浏览器。
+
+## 约定（已定）
+
+- rclone 运行位置：**feral 本机**（用户裁决）。装到 `~/bin/rclone`，无需 root。
+- 触发方式：**自动切换**（用户裁决）——复制/移动时若 `源驱动=SFTP` 且 `对侧驱动=S3`，
+  前端改走 rclone 接口；其余照旧走 OpenList `fs/copy`、`fs/move`。
+- 进度清单路径：仓库根 `PROGRESS.md`（本文件）。
+- rclone remote：由 OpenList 里目标 S3 挂载的 `addition`（endpoint/bucket/access_key_id/
+  secret_access_key/region/root_folder）派生，remote 名 `wdm_r2`。
+- 配置隔离：只写 `~/.config/rclone/wdm.conf`（仅含本工具的 remote），调用时用
+  `--config` 指定，避免污染 feral 上用户已有的 rclone 配置。
+- 后端接口：
+  - `POST /api/rclone/transfer`，入参 `{ mode, src_dir, dst_dir, dst_mount, names }`，返回 `{ jobId }`。
+  - `GET /api/rclone/job/:id` → `{ state, mode, progress, done, total, message, error }`。
+  - `POST /api/rclone/setup`，入参 `{ src_dir, dst_mount }`：在 feral 上装 rclone 并写配置（便于一次性准备/验证）。
+- 前端：`src/features/fs/api.ts` 加 `startRcloneTransfer` / `getRcloneJob`；`Panel.tsx` 的
+  `transfer()` 内自动分流，并用轻量进度提示。
+
+## 任务清单
+
+- [x] 1. 在 `PROGRESS.md` 登记本次任务（本段）
+- [x] 2. 后端 `server/index.mjs`：rclone 直传（`s3CredsForMount` / `sshExec` / `ensureRcloneBinary` / `writeRcloneConfig` / `runRcloneTransfer` + 三条路由）— `node --check` 通过
+- [x] 3. 前端 `src/types.ts` + `src/features/fs/api.ts`：新增 `RcloneJob` 类型与 `startRcloneTransfer` / `getRcloneJob` endpoints
+- [x] 4. 前端 `src/components/Panel.tsx`：`transfer()` 自动分流（SFTP→S3 走 rclone）+ 进度提示（复用 `panel-busy` 角标）
+- [x] 5. 验证：`node --check server/index.mjs` 通过 + `npx tsc --noEmit` 通过
+
+## 验收（含前置阻塞）
+
+- 代码：`node --check server/index.mjs` / `npx tsc --noEmit` 通过。
+- **前置 1（已完成）**：R2 挂载 endpoint 已为 `https://9884d936ff597cce54b3258ebf66f558.r2.cloudflarestorage.com`
+  （ACCOUNT_ID `9884d936ff597cce54b3258ebf66f558`）；实测 `/r2` 可列出 13 项，S3 协议正常，rclone 可用。
+- **前置 2**：feral 上需能下载安装 rclone（`curl` + `unzip`/`python3`）；由 `POST /api/rclone/setup` 或首次传输时自动完成。
+- **端到端（已通过）**：在 `/feral` 写入 17B 测试文件 → `POST /api/rclone/transfer` → 10 秒内 job 变 `done`，
+  `GET /r2` 实测出现该文件（17B）；随后已清理 `/feral`、`/r2` 的测试文件。
+- 验证方式：本地 `curl` 线上 `wdm.laybackzzz.com` 接口 + 线上 OpenList API 交叉核对（本机无法直连 feral，但数据链路已真实验证）。
+
+## 关键结论（feral SSH 限制，已踩坑）
+
+- **feral 每一条 SSH 连接只允许一次 `exec`**：在一条连接上连续发第二条 `exec` 会**静默挂起**（不报错、不超时）。
+- 因此实现改为：一次传输只建**一条**连接、用**一条** `exec` 跑完整条链路
+  （脚本内串起：确保/安装 rclone → heredoc 写配置 → 逐项 `rclone copyto/moveto` → `@done`），
+  用 `@install/@config/@transfer/@file/@done` 标记回传阶段进度。
+- 其余健壮性：远端命令加 `set -e`、`exec </dev/null`、`curl --connect-timeout/--max-time`；SSH 连接 `readyTimeout` 25s。
+- rclone 安装：feral 无 rclone 时自动装到 `~/bin/rclone`（无需 root）；zip 内可执行文件在带版本号目录里，故用通配 `*/rclone` 解压。
+- 配置隔离：只写 `~/.config/rclone/wdm.conf`（remote 名 `wdm_r2`），调用时 `--config` 指定，不污染 feral 已有 rclone 配置。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+- 建议的检查点：本清单 5 项全部完成后，由用户确认再提交。
+
+---
+
+# 增量改动：百度网盘 → 123 零下载秒传（md5 分支）
+
+## 背景
+- 115 挂载直接给 `sha1`，已支持零下载秒传；123 自身给 `md5`。
+- **百度挂载**（`/baidu`，BaiduNetdisk）经 OpenList 返回的 `hash_info`/`hashinfo` 全为 `null`，无 hash。
+- 但百度官方 `list` 接口（`pan.baidu.com/api/list`）**返回文件 `md5`**，故可零下载走 123 `create`(etag=md5) 复用。
+- **夸克** `/quark` 实测：`file/sort`、`file/info`、`fs/get` 均无 sha1/md5，`file/download` 大文件限流（23018）→ 夸克无法零下载，只能「下载算 MD5」兜底。
+
+## 任务清单
+- [x] 1. 登记任务（本段）
+- [x] 2. 后端 `server/index.mjs` 新增 `baiduMd5ForPath(srcPath)`：按挂载前缀定位 BaiduNetdisk 存储，读取 `AccessToken`，调百度 `list` 分页查同名文件取 md5，校验为合法 32 位十六进制，否则返回空串
+- [x] 3. `runRemoteReuse()` 接入：`sha1`/`md5` 都为空时先尝试 `baiduMd5ForPath`，拿到即走 `reuseToPan123({md5})`；取不到再回退「下载算 MD5」
+- [x] 4. 验证
+
+## 验证记录
+- `node --check server/index.mjs` 通过。
+- 临时实例 6188 实测（源 `/baidu/4K/[捷克风光]UHD_PQ_The_Quiet_Czech.ts`，1.31GB，md5 `eefac2581cf3cf0243838413f3427683`）：
+  - job 直接进入 `submit`「用源盘 MD5 提交 123 秒传…」——**未下载**；
+  - `reuse:true`，fileID `39723577`，总耗时 3.6s，即 123 全局池已有该文件，秒传成功。
+- 测试文件已 `/api/v1/file/trash` 删除，刷新后 `/123pan/movie` 恢复 22 项、无残留。
+- 百度 md5 存在异常值：部分文件 md5 第 10 位为非 hex 字符（如 `389750668r…`），此类判定非法 → 回退下载兜底。
+
+## 结论
+- 百度：**已支持零下载**（有合法 md5 时），命中前提同样是 123 全局池存在同 md5+size 内容。
+- 夸克：**做不到零下载**，仅 `file/sort` 之外无 hash 来源；保留「下载算 MD5」兜底。
+
+---
+
+# 实测 — 经阿里云把夸克资源拉到 Feral（中转链路选型）
+
+> 维护人：AI（Trae）。本节记录一次「夸克 → Feral」实测与链路对比结论。
+
+## 环境事实（实测探明）
+
+- **阿里云 139.196.121.33**：本身以 systemd 跑着 **OpenList**（`/opt/openlist`，监听 5244，admin 密码见 `openlist.service.d/override.conf` 的 `OPENLIST_ADMIN_PASSWORD`），并挂了 `/quark`（Quark）与 `/baidu`；装了 `rclone`（`/usr/local/bin`）、`node`、`docker`、`python3`。夸克可达（200），`feral:22222` 从阿里云可达。盘 40G / 剩 32G。
+- **生产 OpenList**（`openlist.laybackzzz.com`，Cloudflare 后）7 个挂载：`/baidu /quark /115 /123pan /cos(S3) /feral(SFTP) /r2(S3)`。`/r2` bucket=`isee-videos`。
+- **Feral**：`~/bin/rclone` + `~/.config/rclone/wdm.conf`（remote `wdm_r2` → 同一 R2 桶）。家目录在 `/media/sdap/jerry`。**本机 Mac 无法直连 Feral，需经阿里云跳板**（`ssh -J`）。
+
+## 链路与速度（样件：`/quark/夸克网盘功能介绍.mp4`，55,832,546 B，md5 `390f883c…`）
+
+| 段 | 方式 | 结果 |
+|---|---|---|
+| 夸克 → 阿里云 | 阿里云拉 OpenList 代理直链 `/p/quark/…` | **19.5 MB/s**（2.86s） |
+| 阿里云 → Feral | rclone SFTP（22222）直传 | **0.71 MB/s**（75.7s）← **瓶颈** |
+| 阿里云 → R2 | rclone S3 上传 | **10.6 MiB/s**（5.6s） |
+| R2 → Feral | Feral 侧 rclone `wdm_r2` 拉取 | **~18 MiB/s**（3.0s） |
+
+- 端到端均验证成功：直传文件与 R2 中转文件都落到 Feral，字节数一致（55,832,546）。
+- 测试残留已清理：阿里云 `/tmp`、Feral `~/wdm_realtest`、R2 `_wdm_speedtest/`。
+
+## 结论
+
+- **「夸克 → Feral」可行**：把夸克拉取放在**大陆节点（阿里云）**即得 ~19 MB/s；瓶颈完全在「出境最后一跳」。
+- **阿里云 → Feral 直传极慢（~0.7 MB/s）**，是阿里云默认国际出口所致。
+- **走 R2 中转最快**：夸克 → 阿里云（快）→ R2（10.6 MiB/s）→ Feral（18 MiB/s）。最后一跳由 Cloudflare peering 承载，比直传快 ~15x。
+- 推荐链路：**夸克 →（阿里云/大陆节点下载）→ Cloudflare R2 → Feral 侧 rclone 拉**。
+
+## 待办（下一步，可选）
+
+- [ ] 若要做成一键流程：在阿里云放一个「拉夸克代理直链 → 传 R2」的脚本，Feral 侧定时/触发 `rclone copy wdm_r2:…`。
+- [ ] 若要大文件：确认 R2 单对象上限与分段（multipart）参数；夸克大文件代理直链的稳定性另测。
+- [ ] 阿里云上临时 rclone 配置 `~/.config/rclone/{wdm_aliyun,r2test}.conf` 可复用或清理。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+
+---
+
+# 实测 — 夸克 → blackhost → Feral（对比阿里云中转方案）
+
+> 维护人：AI（Trae）。本节记录以 blackhost 作中转节点拉夸克、再直传 Feral 的实测与对比结论。
+> 样件同上一节：`/quark/夸克网盘功能介绍.mp4`，55,832,546 B，md5 `390f883c…`。
+
+## 环境事实
+
+- **blackhost**（`45.12.60.41`，`.env` 的 `BLACKHOST_*`）：Debian 12，root，2 核，根分区 38G 剩 35G。
+  工具仅 `curl/wget/python3/ssh/scp/sftp`，**无 rclone/aria2c/node/docker**。
+  地理实测为**东京（Japan, Tokyo, AS12989 Black HOST Ltd）**，非欧洲。
+- **被墙**：`45.12.60.41:22` 从中国大陆（阿里云 / 本机）不可达（check-host.net 海外 8 节点全部可达）。
+  本次全程靠「Mac→阿里云→Feral(端口转发 `-L 127.0.0.1:2222:45.12.60.41:22`)→blackhost」隧道操作，生产上不可用此路径。
+
+## 链路与速度
+
+| 段 | 方式 | 结果 |
+|---|---|---|
+| 夸克 → blackhost | blackhost 拉 OpenList 签名直链 `/p/quark/…`（现取现用） | 55,832,546 B / 0.196s / **285 MB/s**，但为 **Cloudflare NRT 缓存命中**，非真实夸克源速度 |
+| blackhost → Feral | blackhost 侧 `scp -P 22222` 直传（东京→英国） | 55,832,546 B / 13.44s / **3.96 MiB/s** ← 真实瓶颈 |
+| 落盘校验 | size 55,832,546 + md5 `390f883c…` 一致 | 完整性 OK |
+
+## 结论
+
+- **「夸克 → blackhost → Feral」不如「夸克 → 阿里云 → R2 → Feral」**：
+  1. blackhost 在东京，对夸克仍是海外 IP，首拉会限速；测出的 285MB/s 只是 CF 缓存假象，不代表真实回源速度。
+  2. 最后一跳 **东京 → 英国 Feral 仅 3.96 MiB/s**，跨境 RTT 长、单流带宽低，成为硬瓶颈。
+  3. 对比已测最优（上一节）：阿里云拉夸克 ~19.5 MB/s、R2 上传 10.6 MiB/s、R2→Feral ~18 MiB/s，高出一个数量级。
+- blackhost 到国内被墙，无法作为生产中转；**推荐链路仍为：夸克 →（大陆节点）→ R2 → Feral 侧 rclone 拉**。
+
+## 清理
+
+- 已清理：blackhost `/tmp/quark_bh.mp4`、`/tmp/qb.part`、`/tmp/fap.sh`；Feral `~/wdm_bh_realtest.mp4`；本地隧道与临时脚本。
+
+---
+
+# 修复记录 — feral 复制到 R2 报错 `Connection lost before handshake`
+
+## 现象
+- 面板中 feral(SFTP) → R2(S3) 复制/移动，弹窗报红：`Connection lost before handshake`。
+
+## 根因
+- 该字符串来自 `ssh2`（`node_modules/ssh2/lib/client.js:753`）：TCP 已连上，但**对端在发送 SSH banner 之前就断开**，即握手前掉线。
+- 全链路中唯一的 SSH 连接是「VPS → feral（22222）」，故是 feral 侧在握手前断开了连接。
+- 触发条件：feral 对短时间内的多次/并发 SSH 建连做限流（sshd `MaxStartups` 在认证前按概率丢弃连接）。后台 MD5 扫描（`sshListTodoVideos` / `sshHashMany`）与复制传输（`sshSession`）各自独立建连，接近同时发生时先到的被丢。
+- 原有 `sshSession` 一次性建连、无重试，被丢即整单失败。
+
+## 修复
+- `server/index.mjs` 拆分 `sshSessionOnce()`（单次建连）+ `sshSession()`（带退避重试）。
+- 仅对**握手前掉线**（`Connection lost before handshake` / `ECONNRESET` / `Timed out while waiting for handshake`）重试：默认 4 次、间隔 5s。此时尚未执行任何命令，重连不会产生重复传输。
+- 其它错误（如认证失败）不重试，直接透出。
+
+## 验证
+- `node --check server/index.mjs` 通过。
+- 本机 Mac 无法直连 feral，端到端需部署后实测（重启后端 Node 进程生效）。
+- 若后续 `计算MD5`（`sshRunMd5`）或后台扫描也偶发同类报错，可按同样方式给对应建连加重试。
+
+---
+
+# 进度清单 — 123 盘 strm 管理系统（新 Tab）
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+在「挂载管理」右侧新增一个「123盘strm管理系统」Tab，提供完整系统：
+**选 123 源目录/单文件 → 递归扫描 → 生成 `.strm` → 上传到目标挂载（可多个）→ 任务进度与失败明细**。
+strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 A：302 跳转到最新直链，strm 无需随鉴权变化重刷，本服务不承担播放流量）。
+
+## 约定（已定）
+
+- 前端入口：`src/components/StrmManager.tsx`；Tab 注册在 `src/App.tsx`（`View` 增加 `'strm'`）。
+- 源侧：以 `123 Open` 挂载为浏览根；支持**按目录选择（递归）**和**按目录下单文件选择**；源侧含「电视剧」「纪录片」等分类由目录结构体现。
+- 目标侧：从 OpenList 挂载列表里选，**可多选**；可再填一个可选「目标子目录」（对所有目标生效）。
+- strm 内容：`<STRM_PUBLIC_BASE>/api/stream/resolve?path=<源文件路径>&sign=<HMAC>`。
+- 签名密钥：env `STRM_SIGN_SECRET`，缺省回退 `OPENLIST_TOKEN`，再回退字面量 `wdm-strm`。
+- 对外基址：env `STRM_PUBLIC_BASE`，缺省 `https://wdm.laybackzzz.com`。
+- 生成规则：只对视频扩展名（mkv/mp4/ts/avi/mov/wmv/flv/m4v/webm/mpg/mpeg/rmvb/iso）生成；`xxx.mkv` → `xxx.strm`。
+  - 目录源：镜像相对目录结构到每个目标。单文件源：直接放目标根（不镜像）。
+- 后端接口：
+  - `POST /api/strm/scan` `{ dir }` → `{ total, files:[{path,name,size}] }`（递归、仅视频）。
+  - `POST /api/strm/generate` `{ sources:[{path,isDir}], dstDirs:[string] }` → `{ jobId }`。
+  - `GET /api/strm/job/:id` → `{ state, phase, done, total, created, message, errors:[{name,message}] }`。
+  - `GET /api/stream/resolve?path=&sign=` → 校验 `sign` 后取 `pan123DirectLink(path)`，返回 **302 跳转**到最新直链（形态 A）。
+- 关键约束：接口必须返回 302 或媒体流（不能返回 JSON）；根目录(ID=0)不支持直链，源须为已启用直链空间的子目录。
+
+## 任务清单
+
+- [x] 1. 在 PROGRESS.md 登记本次任务（本段）
+- [x] 2. 后端 `server/index.mjs`：strm 扫描/生成/任务轮询 + `/api/stream/resolve` 代理流
+- [x] 3. 前端 `src/types.ts`：新增 strm 类型
+- [x] 4. 前端 `src/features/fs/api.ts`：新增 strm endpoints 与 hooks
+- [x] 5. 前端 `src/components/StrmManager.tsx`：源浏览/多目标选择/进度与失败明细
+- [x] 6. 前端 `src/App.tsx`：在「挂载管理」右侧接入新 Tab
+- [x] 7. 前端 `src/styles.css`：新增 strm 页面样式
+- [x] 8. 验证：`node --check server/index.mjs` + `npx tsc --noEmit`
+
+## 完成记录
+
+- 前端 Tab：「挂载管理」右侧新增「123盘strm管理系统」；`View` 增加 `'strm'`，路由渲染 `StrmManager`。
+- `StrmManager.tsx`：源侧以 123 Open 挂载为浏览根（无则回退全部挂载），支持勾选目录（递归）与单个视频文件；
+  目标侧多选挂载 + 可选统一子目录；任务进度条、成功/失败计数与失败明细列表。
+- 验证：`node --check server/index.mjs` 通过；`npx tsc --noEmit` 退出码 0。
+- 部署注意：新增 env（可选）`STRM_PUBLIC_BASE`（缺省 `https://wdm.laybackzzz.com`）、`STRM_SIGN_SECRET`（缺省回退 `OPENLIST_TOKEN`）；
+  后端改动需重启 Node 进程生效；strm 内指向接口地址，需保证该域名可被 Emby 客户端访问。
+
+### 追加修改（源统计＝目录下所有视频）
+
+- 目录源在后端本就递归展开（`listDirRecursive`）；此前「源」行文案把目录计为 1 项，易误解。
+- 现选中目录时前端调用 `/api/strm/scan` 递归统计其下视频数，chip 显示「N 个视频」，汇总行显示「共约 N 个视频文件（统计中…）」。
+- 文件：`src/components/StrmManager.tsx`（`dirCounts`、`countDir`、`toggleSource`、汇总文案）、`src/styles.css`（`.strm-chip-count`）。`npx tsc --noEmit` 通过。
+
+### 追加修改（目标侧改为可逐层进入的目录浏览器）
+
+- 需求：目标挂载那里，目标对象要能像源侧一样点击进入下层目录，而不是只列挂载根。
+- 状态改动：原 `dstMounts: string[]` / `dstSub: string` 改为 `dstStorage` / `dstPath` / `targets: string[]`。
+- 新增：`dstListQuery`（列当前目标目录，仅目录）、`dstRoot/dstCrumbs/canDstUp`、`switchDst`（切换挂载并重置到根）、`isTarget`、`toggleTarget`；`dstDirs = targets` 直接作为多目标目录传给后端。
+- 目标侧 JSX：挂载 `<select>` + breadcrumbs（「返回上级」+「＋ 选为当前目录 / ✕ 取消当前目录」）+ `.strm-browse` 仅目录列表（点击目录名进入下层、勾选框选中该目录）+ `.strm-selected` 目标 chips（可删）。
+- 汇总行目标数改为 `targets.length`。
+- 文件：`src/components/StrmManager.tsx`；`src/styles.css` 复用既有 `.strm-crumbs/.strm-mini-btn/.strm-browse/.strm-row/.strm-selected` 等类（`.strm-dsts/.strm-dst/.strm-dst-path/.strm-input` 已弃用，暂留）。
+- 验证：`npx tsc --noEmit` 通过（TSC OK）；待浏览器验证。
+
+### 追加修改（目标侧下层目录同时显示子目录与文件）
+
+- 需求：目标侧进入下层目录后，要显示子目录和所有文件（此前仅显示目录）。
+- `dstItems` 过滤逻辑改为含文件，并按「目录优先、再按名」排序（与源侧一致）。
+- JSX：目录行保持「勾选框 + 点击进入下层 + 目录」；文件行显示「禁用勾选框（title=仅目录可设为上传目标）+ 🎬/📄 图标 + 文件名 + 大小」，不可选中为目标。
+- 空态文案由「无子目录」改为「空目录」。
+- 文件：`src/components/StrmManager.tsx`；`npx tsc --noEmit` 通过。
+
+### 追加修改（源目录 → 目标下新建同名子目录）
+
+- 需求：选择**源目录**生成 strm 时，应在目标目录下新建一个与源目录**同名**的子目录，把该源生成的 strm 全部放进这个新子目录（原实现是直接平铺写入目标目录根）。
+- 后端 `server/index.mjs`（`runStrmJob`）：
+  - 目录源分支的 `relDir` 由「源目录内相对路径」改为「**源目录名 + 源内相对子目录**」：
+    `const dirName = baseName(base); const sub = parentDir(f.path).slice(base.length).replace(/^\/+/, ''); const relDir = sub ? joinPath(dirName, sub) : dirName`。
+  - 效果：`/123pan/tv/走向共和 (2003) {tmdb-66498}` → 写入 `/cos/Emby/剧集/走向共和 (2003) {tmdb-66498}/xxx.strm`；源内嵌套子目录结构保留（如 `…/Season 1/xx.strm`）。
+  - 单文件源不变（仍直接写入目标目录根）。
+- 前端 `src/components/StrmManager.tsx`：新增 `writePreview`（目录源＝`joinPath(dst, basename(源))`，文件源＝`dst`），汇总行「将写入」改为展示 `writePreview.join('、')`，与实际落点一致。
+- 验证：`node --check server/index.mjs`、`npx tsc --noEmit`、`npm run build` 均通过。
+- 注意：后端改动无热重载，本地/生产须重启 Node 进程生效。
+
+### 追加修改（resolve 由形态 B 代理改为形态 A 302）
+
+- 裁决（用户）：`/api/stream/resolve` 改为 **302 跳转到真实直链**（形态 A），而非反向代理流。
+  - 动机：strm 只认固定接口地址，123 鉴权/签名变化时**无需重刷 strm**；且客户端 302 后直连 123，**本服务不承担播放流量**。
+- 代码：`server/index.mjs` 的 `GET /api/stream/resolve` 去掉 `fetch(realUrl)` + `Readable.fromWeb(...).pipe(res)`，改为 `res.redirect(302, realUrl)`；随之删除 `import { Readable } from 'node:stream'`（已无其它引用）。
+- 实测结论（2026-12-01，本地 `PORT=6178` 跑真实 123 挂载 `/123pan`）：
+  - 样本：`/123pan/tv/大明风华…/…S01E42….mp4`（6.98 GB）。
+  - `GET /api/stream/resolve?path=&sign=` → **302 Found**，`Location` 为真实 123 直链（`*.cdn.123clouddisk.com`）。
+  - 跟随 302 且带 `Range: bytes=0-1023` → 最终 **206 Partial Content**（`Content-Range` 正确，说明 seek 可用）。
+  - 直链**不带** `Referer` 与**带** `Referer: https://www.123pan.com/` 均返回 206 → 当前 123 侧**未启用 Referer 防盗链**，302 方案无 403 风险。
+    - ⚠️ 此结论仅适用于**未开 URL 鉴权**时；用户随后开启了鉴权，见下方「123 直链 URL 鉴权」小节。
+  - 错误签名 → **403**（自签名校验生效）。
+  - 结论：形态 A（302）端到端可用，VPS 不承担播放流量，strm 无需随鉴权变化重刷。
+- 部署（2026-12-01，`bash scripts/deploy-to-vps.sh`）：生产 `/opt/web-disk-manager` 已更新，远端 `server/index.mjs` md5=`a060186cebfed0eb06413e4955dd858d`（与本地一致），pm2 `web-disk-manager` online，站点 HTTP 200；远端校验 `res.redirect(302` 存在、`Readable.fromWeb` 已移除、坏签名返回 403。备份 `…bak.20261201-155131`。
+  - 注意：首次部署因**阿里云跳板短时 SSH 限流**（`Connection closed by UNKNOWN port 65535`）在 4/4 失败，未生效；等待约 45s 后重跑成功。后续连续 SSH 操作需留意此限流。
+
+### 追加修改（123 直链 URL 鉴权：调用方签名）
+
+- 背景：用户在 123「直链 → 基础功能配置 → URL鉴权」**开启了鉴权**（密钥 `snaketzy123`）。
+  - 现象：开放平台 API `/api/v1/direct-link/url` 返回的直链**不带 `auth_key`**；裸链请求 CDN → **403**（`{"code":1026,"message":"鉴权失败,未发现 auth_key"}`）。
+  - 结论：123 的 URL 鉴权需**调用方自行签名**并追加 `auth_key`（API 只给基础 URL）。
+- 算法（实测确认）：`auth_key = <expire>-<rand>-<uid>-<md5(解码后的URL路径-expire-rand-uid-鉴权密钥)>`；`uid` 取直链路径首段（= 账号 UID）。
+  - 路径必须用 **URL 解码后** 的：用 percent-encoded 路径签名会 403；去掉 uid 前缀也会 403。
+- 代码：`server/index.mjs` 新增 `pan123SignDirectLink()`，在 `pan123DirectLink()` 返回前签名；常量 `PAN123_AUTH_KEY`（缺省则不签名，向后兼容）、`PAN123_AUTH_TTL`（默认 21600s）。
+- 配置：`.env` 新增 `PAN123_AUTH_KEY=snaketzy123`（可选 `PAN123_AUTH_TTL`）。
+- 实测（2026-12-01，本地 `PORT=6199`）：`/api/pan123/direct-link` 返回带 `auth_key`；签名直链 Range → **206**；`/api/stream/resolve` 302 跟随 → **206**；过期签名（expire=过去）→ **403**、有效 → **206**（有效期确实生效）。
+- 待办：生产需在 VPS 的 `.env` 加 `PAN123_AUTH_KEY` 并 `pm2 restart` 才生效。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+- 建议的检查点：本清单 8 项全部完成后，由用户确认再提交。
+
+---
+
+# 修复记录 — 大目录同挂载移动「HTTP 502: read ETIMEDOUT」（后端异步 job + 前端轮询）
+
+## 现象
+- 本地 localhost:5177，源 `/cos/Emby` → 目标 `/cos/Emby/电影` 点「移动」，弹红条 **「移动失败：HTTP 502: read ETIMEDOUT」**。
+  （此前同一操作表现为「移动中…长时间不消失」并被 Cloudflare 以 524 掐断。）
+
+## 根因（本会话实测）
+- COS(S3) 无原生 rename，同挂载移动 = copy + delete，大目录耗时可达 2 分钟以上。
+- 查看线上 OpenList 日志：`/api/fs/move` 请求**恰好 2m0s（120s）后被取消**
+  （`RequestCanceled: request context canceled / caused by: context canceled`），返回 200 但移动未执行；前端拿到 **HTTP 502 read ETIMEDOUT**。
+- grep 全仓库确认**我们代码里没有任何 120s 超时**（无相关 AbortController / timeout）；
+  Nginx 侧 `proxy_read_timeout` 也是 3600s。故 120s 来自**中间网络层**（NAT/防火墙/Cloudflare 空闲连接掐断）——
+  只要浏览器/中间层挂着一个 100s+ 的请求就必然被掐。
+- 结论：**彻底解法 = 后端持有长请求 + 前端轮询**，不让浏览器一直挂着长连接。
+
+## 修复
+- 复用既有异步任务模式（`reuseJobs` / `strmJobs` / `rcloneJobs`：内存 `Map` + `crypto.randomUUID()`）：
+  - **后端 `server/index.mjs`**：
+    - `olFetch()` 增加 `req.on('socket', (socket) => socket.setKeepAlive(true, 15000))`——
+      大对象移动/复制期间 OpenList 侧不发送任何字节，开 TCP keepalive 避免 NAT/防火墙把空闲连接掐断。
+    - 删除同步转发的 `app.post('/api/fs/copy', forward(...))` 与 `app.post('/api/fs/move', forward(...))`；
+      新增 `transferJobs` Map + `runFsTransfer()` + `POST /api/fs/transfer`（校验参数 → 建 job → 立即返回 `{jobId}`，实际调用在后台跑）
+      + `GET /api/fs/transfer/:id`（返回 `{ state, mode, message, taskCount, result }`）。
+  - **前端 `src/types.ts`**：新增 `FsTransferJob` 接口。
+  - **前端 `src/features/fs/api.ts`**：删除 `FsMoveCopyResponse`；`copy`/`move` mutation 替换为
+    `startTransfer`（`POST fs/transfer`）+ `getTransferJob`（`GET fs/transfer/:id`）；
+    导出改为 `useStartTransferMutation` / `useLazyGetTransferJobQuery`。
+  - **前端 `src/components/Panel.tsx`**：`transfer()` 改为「`startTransfer` 拿 jobId → 每 1s `getTransferJob` 轮询」：
+    - running 时显示「{移动|复制}中：{message}（已 Ns，大目录可能需 1–2 分钟）」；
+    - done 且有 `taskCount>0` → 「已提交{移动|复制}任务（N 项），进度见底部任务栏」，否则「{移动|复制}完成」；
+      随后立即 + 2s + 5s 三次 `invalidateTags(['List'])` 兜底刷新；
+    - error → 红条透出 `job.message`。
+    - 未返回 jobId 时提示「后端未返回任务号，请先重启后端使新接口生效」。
+
+## 验证
+- `node --check server/index.mjs` 通过；`npx tsc --noEmit` 通过；`npm run build` 通过。
+- 本地端到端（重启 dev 后端后）：
+  - `POST /api/fs/transfer` 空参 → `{"code":400,"message":"参数不完整"}`；`GET /api/fs/transfer/nonexistent` → `{"code":404,"message":"任务不存在或已过期"}`。
+  - 真实冒烟：建 `/cos/_wdm_transfer_test.txt` → `POST /api/fs/transfer`（move `/cos` → `/cos/Emby/电影`）拿到 jobId →
+    轮询变 `done`（`"Move operations completed immediately"`，`taskCount:0`，同步完成形态）→ 源目录已无该文件、目标目录出现该文件 → 已 `remove` 清理。
+- 生产端到端（Vultr）：新接口 400/404 行为一致；`/api/fs/list?path=/cos` 与公网 `https://wdm.laybackzzz.com/api/fs/transfer` 均正常。
+
+## 生产部署（已完成，2026-12-01）
+- 备份：`/root/backups/wdm-pre-async-20261201-142613.tgz`（含旧 `server/index.mjs` + `.env` + `dist`）。
+- `scp server/index.mjs` → `/opt/web-disk-manager/server/`；`rsync -az --delete dist/` → `/opt/web-disk-manager/dist/`。
+- `pm2 restart web-disk-manager`（id=1，status online，unstable restarts 0）；日志确认 `直连源站 http://127.0.0.1:5244`。
+- 生产 `.env` 的 `OPENLIST_URL` 本就是 `http://127.0.0.1:5244`，`OPENLIST_ORIGIN=http://127.0.0.1:5244`（同机）。
+
+## 遗留
+- 测试数据：`/cos/Emby/电影/test6.mp4`（2.25GB）已按用户指示删除，该目录现为空。
+- 其余 `mkdir/rename/remove/newFile` 仍为同步转发（`forward`），未改为异步 job；若后续也出现长耗时再评估。
+- 后端改动**无热重载**，本地/生产均须重启 Node 进程才生效。
+
+---
+
+# 结论与方案 — 38GB 大文件同挂载移动卡住（>170s）根因重判
+
+> 用户指令：「补结论和方案」。此前「OpenList 不支持 >5GB 复制」的假设**已被源码推翻**，本节为修正后的结论与方案。
+
+## 一、已确认的事实（源码级，v4.2.10）
+
+1. **OpenList 支持 >5GB 服务端复制**（推翻旧假设）。
+   - `drivers/s3/util.go`：`copyFile()` 内 `if size > maxCopyObjectSize(=5GB) { return d.copyFileMultipart(...) }`；
+     `copyFileMultipart()` 走 `HeadObject → CreateMultipartUpload → 循环 UploadPartCopyWithContext(CopySourceRange) → CompleteMultipartUpload`。
+   - 即 38GB 同挂载（同桶）复制 = 服务端分片复制（约 380 片 × 100MB），数据 COS↔COS，不经 OpenList。
+2. **同挂载 move/copy 是「同步执行」，不产生异步任务**。
+   - `internal/fs/copy_move.go` `transfer()`：`if srcStorage.GetStorage() == dstStorage.GetStorage()` 时直接
+     `op.Move/op.Copy(...)` 并 `return nil, err`（不建 task）；仅当 src≠dst 或驱动返回 NotImplement/NotSupport 才走异步 task。
+   - `server/handles/fsmanage.go` `FsMove/FsCopy`：拿到 nil task 即回 `"Move operations completed immediately"`。
+   - 与本文件既有冒烟一致（小文件同挂载 move：`taskCount:0`、同步完成形态）。
+3. **OpenList 自身 HTTP 服务无写超时**：`internal/bootstrap/run.go` → `http.Server{Addr, Handler}`，未设 Read/Write/IdleTimeout。
+4. **WDM 后端 transfer 路径无客户端超时**：`server/index.mjs` `runFsTransfer → olJson → olFetch`，只有 `socket.setKeepAlive(true,15000)`，无 `AbortSignal/setTimeout`（361/392 行的 20s/40s 仅用于 115 扫码）。
+
+## 二、根因判断
+
+- 触发链：38GB 同挂载移动 → OpenList 在 HTTP handler 内**同步**做服务端分片复制 → 单次 HTTP 请求需数分钟，**期间不向客户端发送任何字节**。
+- **WDM→OpenList 链路上存在一个约 2 分钟的空闲/超时组件**；到点断开 → gin 请求 context 取消 → `op.Move(ctx)` 中止 → 分片被丢弃、未 `CompleteMultipartUpload` → **目标目录始终为空**；因本就是同步执行，**OpenList 不留下任何任务**（解释 `/api/task/move|copy/undone` 为空）。
+- 故旧「异步 job」修复只解决了「浏览器→WDM」的长连接，**未解决「WDM→OpenList」的长连接**，问题依旧。
+- **已排除**：OpenList 的 >5GB 能力短板（不存在）、OpenList 服务端超时（未设置）、WDM 客户端超时（未设置）。
+- **待定位的最后一环**（这条 ~2 分钟超时落在哪）候选：
+  1. **Vultr Nginx 的 OpenList vhost（:80）** 的 `proxy_read_timeout/send_timeout`（dev 经 `OPENLIST_ORIGIN=http://45.32.56.92` 走此层）；
+  2. **Cloudflare**（仅当链路实际经 `openlist.laybackzzz.com` 回源）；
+  3. 链路中间 NAT/防火墙（可能性低，已开 15s TCP keepalive）。
+  - 注意：生产 `.env` 为 `OPENLIST_ORIGIN=http://127.0.0.1:5244`（loopback，无代理）。**若 38GB 复现是在生产上，则第 1/2 项不成立，需转向排查 COS 侧分片复制是否被限速/限并发。**
+
+## 三、方案
+
+- **方案 A（推荐，根治）— 让 WDM→OpenList 链路无空闲超时**：
+  - 生产：保持 `OPENLIST_ORIGIN=http://127.0.0.1:5244`、`OPENLIST_HOST=`（空），loopback 直连无代理；**先在生产复现验证**（若生产也卡，见第四节）。
+  - 本地 dev（源站仅开放 80，必走 Vultr Nginx）二选一：把该 OpenList vhost（:80）的 `proxy_read_timeout / proxy_send_timeout / send_timeout` 全设 `3600s`；或改用阿里云中继 `OPENLIST_ORIGIN=http://139.196.121.33:8080` + `OPENLIST_HOST=openlist.laybackzzz.com`（该入口已有 3600s）。
+- **方案 B（备选，规避同步长请求）— 制造「跨存储」让 OpenList 走异步 task**：
+  同挂载=同步、跨存储=异步。把同一 COS 桶再挂载一份（如 `/cos2`），则 `/cos → /cos2` 移动走异步任务，WDM job 立即返回 `tasks`，不受任何 HTTP 超时影响。代价：多一份挂载、语义变绕，仅当方案 A 无法落地时用。
+- **方案 C（体验）**：前端对超大文件移动明确提示「后台进行中，可能数分钟」，避免误判卡死。
+
+## 四、验证与取证（上生产机需用户明确同意）
+- **先复现（不改动）**：对同一大文件发起同挂载 move，`curl -v` 直打 OpenList（绕过 WDM），观察 >2 分钟时是否被断开。
+- 关键取证（前次 SSH 生产已被安全策略拒绝，**须用户明确同意后**执行）：
+  - Vultr Nginx 配置：`grep -R "proxy_read_timeout\|send_timeout\|proxy_send_timeout" /www/server/panel/vhost/nginx/ /etc/nginx/`；
+  - OpenList 日志 `/opt/openlist/data/log/log.log` 中该请求完整堆栈（确认取消来源是「client closed」还是「COS 侧错误」）；
+  - 若为 COS 侧：确认分片复制是否报错/被限并发。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
 

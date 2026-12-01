@@ -47,3 +47,6 @@ next-env.d.ts
 .eslintcache
 .turbo
 .swc
+
+# 运行时数据（PanSou 配置/订阅/资源，含凭据）
+/data

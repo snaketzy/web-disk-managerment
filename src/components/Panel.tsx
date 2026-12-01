@@ -5,18 +5,22 @@ import { navigate, select, setActive, setStorage, toggleHidden } from '../featur
 import {
   api,
   useAdminStoragesQuery,
-  useCopyMutation,
   useGetStoragesQuery,
   useLazyGenerateDirectLinkQuery,
   useLazyGetFileQuery,
+  useLazyGetRcloneJobQuery,
+  useLazyGetReuseJobQuery,
+  useLazyGetTransferJobQuery,
   useListFilesQuery,
   useMkdirMutation,
-  useMoveMutation,
   useNewFileMutation,
   useRemoveMutation,
   useRenameMutation,
   useReuseLocalMutation,
   useSftpMd5Mutation,
+  useStartRcloneTransferMutation,
+  useStartRemoteReuseMutation,
+  useStartTransferMutation,
 } from '../features/fs/api'
 import type { FsItem, Side } from '../types'
 import { usePrompt } from '../ui/PromptDialog'
@@ -108,12 +112,42 @@ function xhrUpload(
   })
 }
 
+// 把 RTK Query mutation 的错误对象（HTTP 错误 / 网络错误 / 非 JSON 解析错误）转成可读文案，
+// 避免「XX失败」这类无法定位原因的兜底提示（项目规范：优先透出具体错误原因）。
+function mutationErrorText(err: unknown): string {
+  if (!err || typeof err !== 'object') return '未知错误'
+  const e = err as { status?: unknown; originalStatus?: unknown; data?: unknown; error?: unknown }
+  if (e.status === 'PARSING_ERROR') return `响应不是合法 JSON（原始状态 ${e.originalStatus}）`
+  if (typeof e.status === 'number') {
+    const data = e.data as { message?: unknown } | string | undefined
+    const msg =
+      typeof data === 'string'
+        ? data.slice(0, 200)
+        : data && typeof data === 'object' && data.message
+          ? String(data.message)
+          : ''
+    // Cloudflare 网关超时：大对象移动/复制超过回源时限（~100s），未完成
+    if (e.status === 524) return '网关超时（524）：操作超过网关时限未完成，请稍后重试或分批处理'
+    // 上游返回 HTML 错误页（非 JSON）时，避免把整段 HTML 当作错误文案
+    if (/<!doctype|<html/i.test(msg)) return `HTTP ${e.status}（上游返回错误页，非 JSON）`
+    return `HTTP ${e.status}${msg ? `：${msg}` : ''}`
+  }
+  if (typeof e.status === 'string') {
+    const detail = typeof e.error === 'string' ? e.error : ''
+    return `${e.status}${detail ? `：${detail.slice(0, 200)}` : ''}`
+  }
+  if (typeof e.error === 'string') return e.error
+  return String((e as { message?: unknown }).message ?? '未知错误')
+}
+
 export default function Panel({ side }: { side: Side }) {
   const dispatch = useAppDispatch()
   const panel = useAppSelector((s) => s.panels[side])
   const isActive = useAppSelector((s) => s.panels.active === side)
   const otherSide: Side = side === 'left' ? 'right' : 'left'
   const otherPanel = useAppSelector((s) => s.panels[otherSide])
+  // 跨面板操作的箭头方向：左侧面板指向右侧（→），右侧面板指向左侧（←）
+  const otherArrow = side === 'right' ? '←' : '→'
   const { prompt, confirm } = usePrompt()
 
   const { data: storagesData } = useGetStoragesQuery()
@@ -161,13 +195,17 @@ export default function Panel({ side }: { side: Side }) {
   const [mkdir] = useMkdirMutation()
   const [rename] = useRenameMutation()
   const [remove] = useRemoveMutation()
-  const [copy] = useCopyMutation()
-  const [move] = useMoveMutation()
+  const [startTransfer] = useStartTransferMutation()
+  const [getTransferJob] = useLazyGetTransferJobQuery()
   const [newFile] = useNewFileMutation()
   const [fetchFile] = useLazyGetFileQuery()
   const [reuseLocal] = useReuseLocalMutation()
+  const [startRemoteReuse] = useStartRemoteReuseMutation()
+  const [getReuseJob] = useLazyGetReuseJobQuery()
   const [fetchDirectLink] = useLazyGenerateDirectLinkQuery()
   const [sftpMd5] = useSftpMd5Mutation()
+  const [startRclone] = useStartRcloneTransferMutation()
+  const [getRcloneJob] = useLazyGetRcloneJobQuery()
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dirInputRef = useRef<HTMLInputElement>(null)
@@ -180,6 +218,8 @@ export default function Panel({ side }: { side: Side }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [reuseMsg, setReuseMsg] = useState<string | null>(null)
+  const [transferMsg, setTransferMsg] = useState<string | null>(null)
+  const [rcloneMsg, setRcloneMsg] = useState<string | null>(null)
   const [reuseMdOpen, setReuseMdOpen] = useState(false)
   const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean } | null>(null)
   const [md5Dialog, setMd5Dialog] = useState<{ name: string; md5: string; copied: boolean; size: number } | null>(null)
@@ -280,6 +320,63 @@ export default function Panel({ side }: { side: Side }) {
     }
   }
 
+  // 远程秒传：把选中的远端文件秒传到对侧 123。
+  // 后端优先用源盘自带的 SHA1 / MD5（零下载），都没有才经 OpenList 流式下载算 MD5。
+  const doRemoteReuse = async () => {
+    if (!selectedFile || selectedFile.is_dir) return
+    if (!otherPanel.storage) {
+      setError('对侧面板未选择存储')
+      return
+    }
+    if (reuseBlocked) {
+      setError(reuseTitle || '对侧挂载不是 123 开放平台，无法秒传')
+      return
+    }
+    setError(null)
+    setReuseMsg('秒传：准备中…')
+    try {
+      const start = await startRemoteReuse({
+        srcPath: joinPath(panel.path, selectedFile.name),
+        dstMount: '/' + otherPanel.storage,
+        dstDir: otherPanel.path,
+      })
+      const jobId = start.data?.data?.jobId
+      if ('error' in start || !jobId) {
+        const msg =
+          (start as { error?: { data?: { message?: string } } })?.error?.data?.message ||
+          start.data?.message ||
+          '远程秒传启动失败'
+        setError(msg)
+        return
+      }
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 800))
+        const q = await getReuseJob(jobId)
+        if (q.error) {
+          setError('远程秒传状态查询失败')
+          break
+        }
+        const job = q.data?.data
+        if (!job) continue
+        if (job.state === 'running') {
+          setReuseMsg(`秒传：${job.message}`)
+          continue
+        }
+        if (job.state === 'error') {
+          setError(job.message || '远程秒传失败')
+          break
+        }
+        dispatch(api.util.invalidateTags(['List']))
+        flashReuse(`秒传完成：${selectedFile.name}`)
+        break
+      }
+    } catch (e) {
+      setError((e as Error).message || '远程秒传失败')
+    } finally {
+      setReuseMsg(null)
+    }
+  }
+
   const doMkdir = async () => {
     const name = await prompt({ title: '新建文件夹', label: '文件夹名称' })
     if (!name) return
@@ -316,6 +413,59 @@ export default function Panel({ side }: { side: Side }) {
     if ('error' in res) setError('删除失败')
   }
 
+  // feral(SFTP) → R2(S3)：走 rclone 在源服务器本机直传（数据不经 VPS）
+  const runRcloneTransfer = async (mode: 'copy' | 'move') => {
+    setError(null)
+    setRcloneMsg('rclone 传输：准备中…')
+    try {
+      const start = await startRclone({
+        mode,
+        src_dir: panel.path,
+        dst_dir: otherPanel.path,
+        dst_mount: otherMount,
+        names: selectedNames,
+      })
+      const jobId = start.data?.data?.jobId
+      if ('error' in start || !jobId) {
+        const msg =
+          (start as { error?: { data?: { message?: string } } })?.error?.data?.message ||
+          start.data?.message ||
+          'rclone 传输启动失败'
+        setError(msg)
+        return
+      }
+      // 轮询后台任务直到结束（大文件可能持续较久）
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 1000))
+        const q = await getRcloneJob(jobId)
+        if (q.error) {
+          setError('rclone 任务状态查询失败')
+          break
+        }
+        const job = q.data?.data
+        if (!job) continue
+        if (job.state === 'running') {
+          setRcloneMsg(`rclone ${job.mode === 'move' ? '移动' : '复制'}中… ${job.message}`)
+          continue
+        }
+        if (job.state === 'error') {
+          setError(job.error || 'rclone 传输失败')
+          break
+        }
+        dispatch(api.util.invalidateTags(['List']))
+        flashReuse(`rclone 完成：${job.message}`)
+        break
+      }
+    } catch (e) {
+      setError((e as Error).message || 'rclone 传输失败')
+    } finally {
+      setRcloneMsg(null)
+    }
+  }
+
+  // 移动/复制：改为「后端异步任务 + 轮询」。大目录、大对象的同挂载操作在 OpenList 侧是同步执行的
+  // （COS 同挂载实为 copy+delete），实测可达 2 分钟以上；若让浏览器一直挂着这个请求，会被中间层
+  // 掐断（Cloudflare 524 / 网络空闲 ETIMEDOUT）。改由后端持有长请求，前端只轮询状态。
   const transfer = async (mode: 'copy' | 'move') => {
     if (!selectedNames.length) return
     if (!otherPanel.storage) {
@@ -326,11 +476,63 @@ export default function Panel({ side }: { side: Side }) {
       setError('源目录与目标目录相同')
       return
     }
-    const res =
-      mode === 'copy'
-        ? await copy({ src_dir: panel.path, dst_dir: otherPanel.path, names: selectedNames })
-        : await move({ src_dir: panel.path, dst_dir: otherPanel.path, names: selectedNames })
-    if ('error' in res) setError(mode === 'copy' ? '复制失败' : '移动失败')
+    // 源为 SFTP、目标为 S3：自动改走 rclone（在源服务器本机直传）
+    if (selfDriver === 'SFTP' && otherDriver === 'S3') {
+      await runRcloneTransfer(mode)
+      return
+    }
+    const verb = mode === 'copy' ? '复制' : '移动'
+    setError(null)
+    setTransferMsg(`${verb}中：正在向 OpenList 提交任务…`)
+    try {
+      const start = await startTransfer({
+        mode,
+        src_dir: panel.path,
+        dst_dir: otherPanel.path,
+        names: selectedNames,
+      })
+      if ('error' in start) {
+        setError(`${verb}失败：${mutationErrorText(start.error)}`)
+        return
+      }
+      const jobId = start.data?.data?.jobId
+      if (!jobId) {
+        setError(`${verb}失败：后端未返回任务号，请先重启后端使新接口生效`)
+        return
+      }
+      // 轮询后台任务直到结束（大目录可能持续 1–2 分钟以上）
+      const startedAt = Date.now()
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 1000))
+        const q = await getTransferJob(jobId)
+        if (q.error) {
+          setError(`${verb}状态查询失败`)
+          break
+        }
+        const job = q.data?.data
+        if (!job) continue
+        if (job.state === 'running') {
+          const secs = Math.round((Date.now() - startedAt) / 1000)
+          setTransferMsg(`${verb}中：${job.message}（已 ${secs}s，大目录可能需 1–2 分钟）`)
+          continue
+        }
+        if (job.state === 'error') {
+          setError(`${verb}失败：${job.message}`)
+          break
+        }
+        if (job.taskCount > 0) flashReuse(`已提交${verb}任务（${job.taskCount} 项），进度见底部任务栏`)
+        else flashReuse(`${verb}完成`)
+        // 兜底：极快的任务可能在轮询间隙内就完成，延迟刷新源/目标列表保证最终一致
+        dispatch(api.util.invalidateTags(['List']))
+        window.setTimeout(() => dispatch(api.util.invalidateTags(['List'])), 2000)
+        window.setTimeout(() => dispatch(api.util.invalidateTags(['List'])), 5000)
+        break
+      }
+    } catch (e) {
+      setError((e as Error).message || `${verb}失败`)
+    } finally {
+      setTransferMsg(null)
+    }
   }
 
   // 统一上传执行：串行上传、实时上报进度、支持取消
@@ -707,6 +909,14 @@ export default function Panel({ side }: { side: Side }) {
         >
           计算MD5
         </button>
+        <button
+          className="ico"
+          title={reuseTitle || '把选中的远端文件秒传到对侧 123（优先用源盘 SHA1/MD5，缺失才下载算 MD5）'}
+          disabled={!canGenLink || !otherPanel.storage || reuseBlocked}
+          onClick={() => void doRemoteReuse()}
+        >
+          远程秒传
+        </button>
         <button className="ico" title="重命名 (F2)" disabled={selectedNames.length !== 1} onClick={() => void doRename()}>
           重命名
         </button>
@@ -816,7 +1026,7 @@ export default function Panel({ side }: { side: Side }) {
           title="复制到对侧面板 (F5)"
           onClick={() => void transfer('copy')}
         >
-          复制 →
+          复制 {otherArrow}
         </button>
         <button
           className="ico"
@@ -824,12 +1034,14 @@ export default function Panel({ side }: { side: Side }) {
           title="移动到对侧面板 (F6)"
           onClick={() => void transfer('move')}
         >
-          移动 →
+          移动 {otherArrow}
         </button>
       </div>
 
       {busy && <div className="panel-busy">处理中…</div>}
+      {transferMsg && <div className="panel-busy">{transferMsg}</div>}
       {reuseMsg && <div className="panel-busy">{reuseMsg}</div>}
+      {rcloneMsg && <div className="panel-busy">{rcloneMsg}</div>}
       {reuseMdOpen && (
         <ReuseMd5Dialog onClose={() => setReuseMdOpen(false)} onConfirm={(v) => void doReuseByMd5(v)} />
       )}
