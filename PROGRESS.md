@@ -805,7 +805,8 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 代码：`server/index.mjs` 新增 `pan123SignDirectLink()`，在 `pan123DirectLink()` 返回前签名；常量 `PAN123_AUTH_KEY`（缺省则不签名，向后兼容）、`PAN123_AUTH_TTL`（默认 21600s）。
 - 配置：`.env` 新增 `PAN123_AUTH_KEY=snaketzy123`（可选 `PAN123_AUTH_TTL`）。
 - 实测（2026-12-01，本地 `PORT=6199`）：`/api/pan123/direct-link` 返回带 `auth_key`；签名直链 Range → **206**；`/api/stream/resolve` 302 跟随 → **206**；过期签名（expire=过去）→ **403**、有效 → **206**（有效期确实生效）。
-- 待办：生产需在 VPS 的 `.env` 加 `PAN123_AUTH_KEY` 并 `pm2 restart` 才生效。
+- 生产部署（已完成，2026-12-01）：`bash scripts/deploy-to-vps.sh` 推送含签名的 `server/index.mjs`（远端 md5 `caf3ec63d4e87468f8c7f03a5be51e0d`，pm2 online，站点 HTTP 200）；VPS `/opt/web-disk-manager/.env` 追加 `PAN123_AUTH_KEY=snaketzy123`（deploy 脚本不含 `.env`，需手动补）并 `pm2 restart web-disk-manager --update-env`。
+  - 生产实测（`https://wdm.laybackzzz.com`，样本 `/123pan/movie/Crash.1996.UHD.BluRay.2160p.10bit.HDR.DTS-HD.MA.5.1.x265-beAst.mkv`）：`/api/pan123/direct-link` 返回带 `auth_key`；签名直链 `Range` → **206**；`/api/stream/resolve` → **302**（Location 带 `auth_key`）→ 跟随 `Range` → **206**；坏签名 → **403**。
 
 ## 提交检查点
 
