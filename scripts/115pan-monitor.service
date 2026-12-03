@@ -1,0 +1,17 @@
+[Unit]
+Description=Check the public 115 Pan VIP catalog and email when a plan above 50 TB appears
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/node /opt/115pan-monitor/115pan-monitor.mjs
+DynamicUser=yes
+PrivateTmp=yes
+ProtectHome=yes
+StateDirectory=115pan-monitor
+StateDirectoryMode=0700
+LoadCredential=smtp-password:/etc/115pan-monitor/smtp-password
+TimeoutStartSec=90s
+MemoryMax=640M
+UMask=0077

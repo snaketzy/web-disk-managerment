@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the Quark Pan pricing monitor at :40 every hour
+
+[Timer]
+OnCalendar=*-*-* *:40:00 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the 115 Pan VIP catalog monitor at :20 every hour
+
+[Timer]
+OnCalendar=*-*-* *:20:00 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

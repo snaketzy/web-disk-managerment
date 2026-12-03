@@ -1192,6 +1192,20 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - [x] 16 部剧按剧名、年份核对 TMDB；2000 版《碧血剑》按 TVB 阵容及 35 集确认为 TMDB 94068。
 - [x] 16 张剧集主海报和 644 张分集图片经原生接口写入并逐图回读；294 集使用对应 TMDB 剧照，350 集使用同剧背景图。客户端 API 确认 16/16 剧集、644/644 分集有图片，生产已落盘共 28 张剧集主图和 1,201 张分集图。未改 COS、STRM 或自动刮削策略，未重启 Emby。
 
+### 电影库客户端兼容与补图
+
+- [x] 上线电影库 `Subviews: ["movies"]` 兼容补丁。生产三个接口、隔离回归及手机 Emby 3.5.72 均已验证。旧 core 备份在 `/opt/ai-emby/movie-subviews-20261203.Yykdvt/core.before`。
+- [x] 只读盘点：9 部电影均无主海报和背景图，API 未返回 TMDB/IMDb ID、有效年份或简介；电影库 `AutoMetadata`、`RefreshMissingImages`、`WriteNFO`、`WriteArtwork` 均未启用。
+- [x] 按用户指示，仅开启电影库 `AutoMetadata` 和 `RefreshMissingImages`，生产回读均为 `true`；`WriteNFO` 和 `WriteArtwork` 保持关闭。未手动触发扫描或重启。当前版本的定期补缺图只处理近期剧集单集，电影图片由扫描后的元数据任务补齐。
+- [x] 按用户指示，通过原生 `/admin/scan` 手动扫描「电影」库；队列接受并完成，索引仍有 9 部，扫描状态恢复 `idle`，之前的目录不可用错误已清除。扫描后后台任务已写入至少 1 部元数据和 1 张主海报；全库刮削结果尚未确认。
+- [x] 扫描后的自动刮削已为 9/9 部电影写入元数据、主海报和背景图。最后一笔元数据及图片分别在扫描结束后约 88 秒和 96 秒入库。无需再手工补图，电影库旁车文件写入保持关闭。
+- [x] 复现安卓电影列表破图对应的取图失败：服务端为刮削海报返回固定 `custom`，只带该标签请求返回 401，带用户会话则返回 JPEG；原有剧集图片带签名标签即可获取。本地已改为让核心服务签发并校验刮削图片标签，去掉网关覆盖和拦截；不需要重刮。
+- [x] 隔离 PostgreSQL 三项图片回归测试通过。生产 core + gateway 成对替换并重启，健康检查通过；回滚备份在 `/opt/ai-emby/movie-artwork-20261203.zWCHsu/`。生产网关直连验证 9 张海报、9 张背景图和 1 张剧集海报均凭签名返回图片，无效标签仍返回 401，`Subviews` 保留。公网抽验已返回 200 和图片字节；全量公网检查遇到超时。
+- [ ] 等待 Android 真机确认电影库海报显示。
+- [x] Android 首页反馈确认单片图片可加载，但「我的媒体」电影库入口无拼图、「继续收听」误显示电影竖海报。已本地修复：库拼图读取数据库刮削海报；续播遵循官方客户端的 `MediaTypes=Audio` / `Video` 请求，不修改进度。隔离 PostgreSQL 的 5 项取图及续播回归全部通过。
+- [x] 首页拼图及续播过滤修复已替换生产 core 并重启，gateway 未改，无需重刮。电影库签名拼图直连和公网均返回 HTTP 200 JPEG（71,144 字节）；测试账号续播 `Audio=0`、`Video=9`。旧 core 备份在 `/opt/ai-emby/movie-home.98quwL/core.before`。
+- [ ] 等待 Android 真机确认首页电影库拼图和继续收听分区。
+
 ---
 
 # 修复记录 — 左右目录面板高度未撑满
@@ -1267,7 +1281,9 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 改动（`src/components/EmbyManager.tsx`）：挂载块移除单容器行；服务块改为 `sys.containers.map` 渲染，每行 label `docker:<name>`、重启目标 `docker:<name>`。
 - 验证：`node --check server/index.mjs` 通过；`npm run build`（tsc + vite）通过；重启本地 dev 后 `GET /api/emby/system/status` 返回
   `containers=[ai-emby(running), ai-emby-postgres(running), emby(exited)]`，主容器 `ai-emby`；服务 `rclone-emby`/`rclone-emby-cdn` active、`emby-tmdb-hosts` inactive。
-- 待办：视需要部署到 Vultr（`bash scripts/deploy-to-vps.sh`）；核实 `rclone-emby`/`emby-tmdb-hosts` 是否需指向 `ai-emby` 容器（属迁移步骤 7/8 验证范围）。
+- 待办：视需要部署到 Vultr（`bash scripts/deploy-to-vps.sh`）；核实 `emby-tmdb-hosts` 是否需指向 `ai-emby` 容器（属迁移步骤 7/8 验证范围）。
+- 部署结果（用户确认「好的，部署」）：`bash scripts/deploy-to-vps.sh` 成功。备份 `/opt/web-disk-manager.bak.20261203-024640`；上传 md5 `f5af16bcb79298b0d652bad4316bf64e`；线上 `server/index.mjs` md5 `d781b2972684037a6e4400a122be578a`；pm2 online；站点 HTTP 200。
+  线上 `GET /api/emby/system/status` 返回 `containers=[ai-emby(running), ai-emby-postgres(running), emby(exited)]`，主容器 `ai-emby`。
 - 提交检查点：未经用户明确同意，不执行 `git commit` / `git push`。
 
 # 进度清单 — 123 云盘 6PB 监控迁移至阿里云
@@ -1284,4 +1300,64 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 范围扩展（2026-12-03）：通知条件由「仅 6PB」放宽为「任意 PB 容量，或 ≥100TB 容量」。`findOffers` 改为按容量数值判定（`PB` 值×1024 或 `TB` 值 ≥ 100）；状态由布尔 `inStock` 改为记录命中列表 `offers`，对**新增**命中项发信（避免重复；价格/文案变化会视为新项）。服务 `Description` 同步更新为「large storage plan (any PB size, or 100 TB and above)」。
 - 范围扩展验证：本地 12 条样例断言全通过（6PB/128TB/1.6PB/16PB/100TB 命中；99TB/禁用/即将上架/下载流量 均排除）。阿里云 `scp` 更新脚本与 service 单元 → `daemon-reload` → `systemctl start` 实测 `Public catalog checked: 0 matching large-storage offer(s), 0 new.`（`Result=success`、`ExecMainStatus=0`）；timer `enabled`/`active`，下次运行 `2026-12-03 09:00:00 CST`。
 - 启用验收：北京时间 2026-12-03 04:59 正式服务手动运行成功，未发现 6PB 在售；系统显示首次定时运行于 05:00。Trae 保持暂停。
+- 范围再调整（2026-12-03）：通知条件由「大容量上新」改为「公开商品目录**任意变化**」（上架/下架/价格或文案变化均通知）。`findOffers` 重写为 `snapshot`：对全部可见商品卡片做规范化快照（含禁用态 `[不可用]` 标记），与上次快照求差集（added/removed）后发信；缺失 `snapshot` 的首次运行只记录基线、不发信；检查异常仍保留一次去重提醒。状态文件字段由 `offers` 改为 `snapshot`。`123pan-monitor.service` 的 `Description` 同步改为「Check the public 123 Pan catalog and email when any product changes」；timer 仍为北京时间每小时整点，未改动。
+- 待部署：本次改动需 `scp` 覆盖阿里云 `/opt/123pan-monitor/123pan-monitor.mjs`、`/etc/systemd/system/123pan-monitor.service` → `systemctl daemon-reload` → `systemctl restart 123pan-monitor.timer`；首次运行会记录基线（不发信）。`node --check` 本地已通过。
 - 维护：执行人每完成一个文件或部署验证步骤，立即更新本节。提交检查点为脚本验证及部署验收后，未经用户明确同意不提交或推送。
+
+# 进度清单 — 115 网盘 VIP 目录监控（对齐 123 方案）
+
+- 需求：与 123 一致——部署在阿里云 `139.196.121.33`，systemd 每小时整点（北京时间）检查公开 VIP 页，命中即用阿里云 DirectMail 邮件通知 `jerry.z.g.tang@outlook.com`；「高于 50TB 的套餐出现」时通知。
+- 已确认：115 `https://115.com/life/mine/vip` 为客户端渲染，curl 仅得「正在验证访问权限」加载态，必须用无头 Chromium 渲染。真实套餐区为「VIP 服务」购买卡 `div.vip-product-card`，每卡套餐名位于卡内 `.relative` 的第一个子元素（如 `1年VIP+50TB`）；页面级营销文案另含 `超大初始空间 5PB/5TB/15GB`（须排除）。
+- 已完成：`scripts/115pan-monitor.mjs`（渲染页面 → 仅读取 `.vip-product-card` 的套餐标题 → `findLargePlans` 提取 `(TB|PB)` 且 >50TB → 与上次 `offers` 求新增 → DirectMail 发信；首次运行只记基线不发信；异常去重提醒；`STATE_DIRECTORY/status.json` 原子写）。`node --check` 通过，`findLargePlans` 样例断言全通过。
+- 已完成：`scripts/115pan-monitor.service`（DynamicUser/StateDirectory/`LoadCredential=smtp-password`/资源限制）与 `scripts/115pan-monitor.timer`（`OnCalendar=*-*-* *:00:00 Asia/Shanghai`）。
+- 已完成：`scripts/deploy-115monitor.sh`（对齐 `deploy-to-vps.sh` 的凭据安全模式：SSH 密码运行时从 `.env` 按 `ip=` 分组读取，不落盘、不打印；`state` 子命令用于读取远端状态）。
+- 已部署并启用（2026-12-03）：`scp` 上传三件套 → `/opt/115pan-monitor/`（`node_modules` 复用 `/opt/123pan-monitor/node_modules`）→ 凭据复用 `/etc/123pan-monitor/smtp-password` → 安装单元 → `daemon-reload` → `enable --now 115pan-monitor.timer`。
+- 已验收（首次，旧全文版）：首次运行 `Result=success`、`ExecMainStatus=0`，日志 `Public catalog checked: baseline recorded, 1 plan(s) above 50 TB.`；`offers=["5PB"]` 实为营销文案误命中。
+- 已修正并重新部署（2026-12-03）：检测收窄至真实套餐卡——选择器由 `article[membershipPlan]`（分析缓存得出的错误结构，服务端 30s 超时）改为实测的 `.vip-product-card`，仅读取每卡套餐标题（卡底「标配含5TB…」pill 及页面级营销文案均不读）。试跑 `Result=success`、`ExecMainStatus=0`，日志 `Public catalog checked: 0 plan(s) above 50 TB, 0 new.`；状态文件 `{"offers":[],"error":false}`（营销 `5PB` 已排除；真实套餐当前最高为 `1年VIP+50TB`，`50TB ≤ 50TB` 故不计）。timer `NEXT=2026-12-03 11:00:00 CST`。
+- 待办：暂停/删除 Trae 定时任务 `b5f36812`（新方案上线后可停）。
+- 维护：执行人每完成一个文件或部署验证步骤，立即更新本节。提交检查点为脚本验证及部署验收后，未经用户明确同意不提交或推送。
+
+# 进度清单 — 夸克网盘价格监控（阿里云，每小时）
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+与 123/115 一致：部署在阿里云 `139.196.121.33`，systemd 定时器按北京时间**每小时整点**检查夸克网盘公开套餐页，**出现价格变化即用阿里云 DirectMail 邮件通知** `jerry.z.g.tang@outlook.com`；无变化不发信。
+
+## 约定（已定）
+- 监测页：`https://b.quark.cn/apps/qkvip/routes/index`（夸克会员/套餐公开页，客户端渲染，需无头 Chromium）。
+- 快照口径：只采集「含 `¥` 的最内层价格节点」规范化文本（避开「N天HH:MM:SS后失效」倒计时、会员到期时间等易变文案），集合求差 → 新增/移除即视为价格变化。
+- 首次运行：只记基线，不发信。检查异常：去重提醒一次。
+- 状态文件：`STATE_DIRECTORY/status.json`（字段 `snapshot`），原子写。
+- 依赖：复用 `/opt/123pan-monitor/node_modules`（web 依赖：playwright-core + nodemailer）；Chromium `/usr/bin/chromium`。
+- 凭据：复用 `/etc/123pan-monitor/smtp-password`（发件 `notify@jvecloud.com`）。
+- 定时：`OnCalendar=*-*-* *:00:00 Asia/Shanghai`。
+
+## 文件清单（子步）
+- [x] 1. 本清单登记（本段）
+- [x] 2. `scripts/quarkpan-monitor.mjs`（node --check 通过）
+- [x] 3. `scripts/quarkpan-monitor.service`
+- [x] 4. `scripts/quarkpan-monitor.timer`
+- [x] 5. `scripts/deploy-quarkmonitor.sh`（bash -n 通过）
+- [x] 6. 部署到阿里云并 `--check` 实测可抓取（必要时修订选择器）
+- [x] 7. 启用 timer 并验收（首次记基线不发信）
+
+## 部署记录（2026-12-03）
+- 选择器修订：夸克页 `¥` 与其数字在**不同文本节点**，原「按文本节点」匹配只得 1 条；改为采集「含 `¥数字` 的**最内层元素**」，快照由 1 条增至 16 条（包月/包年/包季/花呗分期/优惠券）。
+- 直接以 root `node … --check` 会失败（`browserType.launch: … has been closed`）——Chromium 沙箱拒绝以 root 运行；**必须经 systemd（`DynamicUser=yes` 非 root）**。用 `systemd-run --property=DynamicUser=yes` 临时单元验证通过。
+- 部署结果：`quarkpan-monitor.timer` `enabled`+`active`，`NEXT=… 11:00:00 CST`；首跑 `Result=success`，日志 `baseline recorded with 16 price node(s)`，**未发信**（首跑仅记基线）。
+- 状态文件 `/var/lib/quarkpan-monitor/status.json`：`snapshot`(16) + `error:false`。
+- 依赖复用 `/opt/123pan-monitor/node_modules`；凭据复用 `/etc/123pan-monitor/smtp-password`。
+- 三个监控 timer 现同时于每小时整点运行：`115pan-monitor` / `123pan-monitor` / `quarkpan-monitor`。
+
+## 事故与修复：11:00 三监控并发超时（2026-12-03）
+- 现象：11:00 收到三封「check failed」邮件（115/123/夸克），报错均为 `page.goto: Timeout 20000ms exceeded`（115 另有一次 `page.waitForFunction` 超时）。
+- 根因：三个 timer 均设 `OnCalendar=*-*-* *:00:00`，整点**同一秒并发**启动三台无头 Chromium；本机仅 **1.6 GB 内存**，并发抢内存/CPU → 页面加载超时，且总耗时超 `TimeoutStartSec=90s` 被 systemd 强杀。11:20 重启时 115/123 又并发一次，123 再次超时 → 证实「并发即超时，单跑正常」。
+- 修复：三 timer **错峰**——`123pan-monitor` `*:00:00`、`115pan-monitor` `*:20:00`、`quarkpan-monitor` `*:40:00`（各隔 20 分钟）。已推 unit、`daemon-reload`、`restart` timer。
+- 验证：夸克单跑 `Result=success`，16 条价格 0 变化，未发信；timer 下一次触发分别为 12:00 / 12:20 / 12:40。
+- 备注：单跑偶发超时（如 115 于 10:34 单独失败一次）属站点侧瞬时慢，非并发问题；如需进一步降噪，可给三个脚本各加一次「失败重试」。
+
+## 提交检查点
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+- 维护：每完成一个文件或部署验证步骤，立即更新本节。

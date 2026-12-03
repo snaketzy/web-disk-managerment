@@ -1,0 +1,17 @@
+[Unit]
+Description=Check the public Quark Pan membership pricing and email when it changes
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/node /opt/quarkpan-monitor/quarkpan-monitor.mjs
+DynamicUser=yes
+PrivateTmp=yes
+ProtectHome=yes
+StateDirectory=quarkpan-monitor
+StateDirectoryMode=0700
+LoadCredential=smtp-password:/etc/quarkpan-monitor/smtp-password
+TimeoutStartSec=90s
+MemoryMax=640M
+UMask=0077
