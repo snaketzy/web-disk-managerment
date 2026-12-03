@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the 123 Pan catalog monitor at the top of every hour
+
+[Timer]
+OnCalendar=*-*-* *:00:00 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

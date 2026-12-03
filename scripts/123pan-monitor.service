@@ -1,0 +1,17 @@
+[Unit]
+Description=Check the public 123 Pan catalog for a large storage plan (any PB size, or 100 TB and above)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/node /opt/123pan-monitor/123pan-monitor.mjs
+DynamicUser=yes
+PrivateTmp=yes
+ProtectHome=yes
+StateDirectory=123pan-monitor
+StateDirectoryMode=0700
+LoadCredential=smtp-password:/etc/123pan-monitor/smtp-password
+TimeoutStartSec=90s
+MemoryMax=640M
+UMask=0077

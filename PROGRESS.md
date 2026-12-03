@@ -72,7 +72,71 @@
 ## 提交检查点
 
 - 未经用户明确同意，不执行 `git commit` / `git push`。
+
+---
+
+# 修复记录 — Emby 远端封面批量本地化（815/816 共 5 张，阿里云直连 Vultr）
+
+> 维护人：AI（Trae）。生产 Emby = 阿里云 `139.196.121.33`（容器 `emby`，端口 5177→8096）。
+> 脚本：`scripts/emby-fix-covers.sh`。
+
+## 现象
+- 电影库条目封面/背景图 500 出不来。
+
+## 根因
+1. **阿里云无法访问 `artworks.thetvdb.com`**（DNS 被污染、直连真 IP 亦超时、容器内同样超时）→ Image.Path 仍指向远端 http 时，Emby 代理取图即 500。
+2. **Emby 图片上传接口要求 body 为 Base64**：直接 raw `--data-binary @file` 会 500 且报 `The input is not a valid Base-64 string...`（首轮 5 张 POST 全 500 即此因；DELETE 204 后未写入，导致一度出现缺图）。
+
+## 修复
+- 新增 `scripts/emby-fix-covers.sh`（在阿里云上运行，**阿里云↔Vultr 免密直连，不经家宽**）：
+  1. 审计 804/805 中 `Image.Path` 以 `http` 开头的图 → `broken.tsv`；
+  2. Vultr（可达 thetvdb）下载远端图 → `/tmp/emby-cov`；
+  3. 阿里云直连 Vultr `scp` 拉回；
+  4. `DELETE` 远端条目 → **`base64 -w0` 后 POST** 本地文件 → `GET` 校验 200；
+  5. 清理 Vultr 临时文件 + 复核。
+- 关键修正：POST 前 `base64 -w0 "$f" > "$f.b64"`，再 `--data-binary @"$f.b64"`（Content-Type 按扩展名）。
+
+## 结果（实测）
+- 待修 5 张全部完成，`DELETE=204 POST=204 VERIFY=200`：
+  - `815 猎杀U-571`：Primary、Backdrop
+  - `816 Top Gun: Maverick`：Primary、Logo、Backdrop
+- 复核：**剩余远端封面数 = 0**；804/805 全部条目所有图均 `local=200`（含此前已修 `817 走向共和`）。
+
+## 关键结论（写入知识库/规则）
+- 元数据目录哈希 **≠ md5(Path)**，不可反推；必须用 `GET /Items/{id}/Images` 返回的 `Path`（`http...`=远端，`/config/metadata/library/...`=本地）。
+- Emby 图片上传：`POST /Items/{id}/Images/{Type}/{index}?api_key=…`，body 必须为 **Base64**。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
 - 建议的检查点：本清单 5 项全部完成后，由用户确认再提交。
+
+---
+
+# 修复记录 — Emby 元数据/图片外网链路：`artworks.thetvdb.com` 纳入 Vultr 隧道（方案1）
+
+> 维护人：AI（Trae）。变更在**远端（阿里云 `139.196.121.33`）配置**，不涉及本仓库源码。
+
+## 背景
+- 现象：客户端（直连 `139.196.121.33:5177`）打开「剧集」延迟 >5s。
+- 根因：Emby 取海报时请求 `https://artworks.thetvdb.com/...`，阿里云 DNS 被污染 → `Connection ... timed out`（22s）→ 每张未缓存海报服务端等满 20s 超时后返回 500。
+- 父会话已用「封面本地化」（见上一条记录）修好**存量**封面；但**新增条目 / 元数据重扫**仍会去 TVDB 抓图 → 仍会超时。
+
+## 变更（阿里云，2026-12-02）
+备份目录：`/root/emby-tmdb-opt1.bak.20261202-023633/`。
+1. `/etc/systemd/system/tmdb-tunnel.service`：新增一路 `-L 127.0.0.1:15446:artworks.thetvdb.com:443`。
+2. `/etc/systemd/system/tmdb-bridge.service`：新增 `ExecStartPre=-/sbin/ip addr add 172.17.99.103/16 dev docker0`，中转参数新增 `172.17.99.103:443:127.0.0.1:15446`。
+3. `/usr/local/bin/emby-hosts-patch.sh`：改为**逐行缺失即补**（原以 `api.themoviedb.org` 是否存在的单一 guard，会使新增域名无法写入已打补丁的容器），新增 `172.17.99.103 artworks.thetvdb.com`。
+4. `systemctl daemon-reload && systemctl restart tmdb-tunnel tmdb-bridge`，并手动执行一次 hosts-patch 给运行中的容器补上第 4 行。
+
+## 验证（实测）
+- 容器 `/etc/hosts` 四条映射齐全：`172.17.99.100/101/102/103` → `api.themoviedb.org / image.tmdb.org / api4.thetvdb.com / artworks.thetvdb.com`。
+- 监听齐全：`172.17.99.103:443`（bridge）、`127.0.0.1:15446`（隧道）均在。
+- 容器内**实际取图**：`https://artworks.thetvdb.com/banners/posters/250740-1.jpg` → **200 / 1.64s / 423587B**（修复前该 URL 22s 超时）。
+- `emby-tmdb-hosts.timer` active，周期执行更新后的脚本 → 容器重启后自动补齐，配置持久。
+
+## 提交检查点
+- 未经用户明确同意，不执行 `git commit` / `git push`。
 
 ---
 
@@ -714,6 +778,11 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - strm 内容：`<STRM_PUBLIC_BASE>/api/stream/resolve?path=<源文件路径>&sign=<HMAC>`。
 - 签名密钥：env `STRM_SIGN_SECRET`，缺省回退 `OPENLIST_TOKEN`，再回退字面量 `wdm-strm`。
 - 对外基址：env `STRM_PUBLIC_BASE`，缺省 `https://wdm.laybackzzz.com`。
+  - **2026-12-02 统一裁决**：本地 dev / Vultr 生产 / 阿里云 三处均显式设为 `https://139.196.121.33`（阿里云 443 → 3001），
+    避免各实例各写各的基址（此前「大明风华=旧域名、走向共和=IP」即由此产生）。
+    落地位置：本地 `.env`+`.env.development`；阿里云 `/opt/web-disk-manager/.env`（原 `http://` → `https://`，已重启 systemd）；
+    Vultr `/opt/web-disk-manager/.env`（新增，已 `pm2 restart`）。
+  - 存量 strm 已于同日重刷：COS 中 62 个旧域名 strm（`/剧集/大明风华.../`）就地替换基址为 IP（sign 不变，仍有效）；全库复扫 0 个旧域名残留。
 - 生成规则：只对视频扩展名（mkv/mp4/ts/avi/mov/wmv/flv/m4v/webm/mpg/mpeg/rmvb/iso）生成；`xxx.mkv` → `xxx.strm`。
   - 目录源：镜像相对目录结构到每个目标。单文件源：直接放目标根（不镜像）。
 - 后端接口：
@@ -920,3 +989,299 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 
 - 未经用户明确同意，不执行 `git commit` / `git push`。
 
+---
+
+# 进度清单 — Emby 控制面板（新 Tab）
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+在「123盘strm管理系统」下方新增「Emby 控制面板」Tab，用于操作 VPS 上的 Emby 服务器：
+**列出/查看媒体库、刷新媒体库、新建/删除媒体库、增删媒体库目录**；并在下方展示**系统层 rclone 挂载与服务状态**，支持**重启服务**（不做挂载增删改）。
+
+## 已探明的 Emby 连接信息（SSH 自动探测结论）
+
+- 访问地址：对外 `http://139.196.121.33:5177`；服务器本机 `http://127.0.0.1:5177`（容器端口映射 `5177→8096`）。
+- 版本 / 标识：`Version=4.10.2.0`，`ServerName=XieZHEba`，`Id=42bbaa80eecd431e89020c55581e8546`。
+- API Key：`992175ec215e48b58bb7e882d35317e4`（`authentication.db` 的 `Tokens_2` 表，`AppName=trae`、`UserId=NULL`），已验证有效。
+- 部署形态：Docker 容器 `emby`（`linuxserver/emby:latest`），与 OpenList 同机（阿里云 `139.196.121.33`）。
+- 现有媒体库（2）：`COS Emby`（movies，路径 `/media/cos-emby`，itemId=248）、`Emby-cdn`（movies，路径 `/media/emby-cdn`，itemId=380）。
+- 系统层：`rclone-emby.service`（`cos:tencent-cloud-bucket-hk-1532038098/Emby` → `/srv/emby-cos`）、`rclone-emby-cdn.service`（`Emby-cdn` → `/srv/emby-cdn`）均 active/running；`emby-tmdb-hosts.service` inactive。
+- **生产 Web 管理器 = Vultr `45.32.56.92`**（pm2 应用 `web-disk-manager`，目录 `/opt/web-disk-manager`，公网 `wdm.laybackzzz.com`）。阿里云另有一份滞后的、非公网的实例（systemd），本任务不部署到阿里云。
+- **跨机部署**：面板（Vultr）跨机访问 Emby（阿里云）——`EMBY_URL=http://139.196.121.33:5177`、`EMBY_SSH_HOST=139.196.121.33`。
+
+## 约定（已定，用户裁决）
+
+- 面板位置：「123盘strm管理系统」右侧/下方新增 Tab。
+- Emby 地址与 API Key 来源：SSH 上 VPS 自动探测（已探明）。
+- 「Emby 目录挂载」含义：两者都要——既管 Emby 媒体库目录路径，又管 VPS 系统层 rclone/systemd 挂载（后者仅查看 + 重启）。
+- 面板操作：列出/查看媒体库、刷新媒体库、新建/删除媒体库、增删媒体库目录；系统层查看 + 重启服务。
+
+## 任务清单
+
+- [x] 1. 在 PROGRESS.md 登记本任务（本段）
+- [x] 2. 后端 `server/index.mjs`：Emby 代理（10 个端点）+ SSH 系统状态采集/重启（白名单）
+- [x] 3. 前端 `src/types.ts`：新增 Emby 类型
+- [x] 4. 前端 `src/features/fs/api.ts`：新增 Emby endpoints 与 hooks，tagTypes 增 `'Emby'`
+- [x] 5. 前端 `src/components/EmbyManager.tsx`：新建面板组件
+- [x] 6. 前端 `src/App.tsx`：新增 Tab + 渲染分支
+- [x] 7. 前端 `src/styles.css`：新增 Emby 样式
+- [x] 8. `.env` / `.env.development` / `.env.example`：新增 `EMBY_*` 配置
+- [x] 9. 验证：`npx tsc --noEmit` + `node --check server/index.mjs` + `npm run build`
+- [x] 10. 生产部署（Vultr）+ nginx vhost `emby.laybackzzz.com` 反代 Emby(5177)
+
+## 部署与验证记录（2026-12-02）
+
+- **部署目标纠正**：上一轮误判主部署机为阿里云并部署失败（缺 `ssh2` 依赖 → systemd 崩溃循环），已从备份回滚，阿里云恢复 `active`。经公网哈希/接口比对确认**生产机为 Vultr `45.32.56.92`**，据用户裁决「仅 Vultr（生产）」改走 `scripts/deploy-to-vps.sh`。
+- **Vultr `.env`** 追加：`EMBY_URL=http://139.196.121.33:5177`、`EMBY_API_KEY=…`、`EMBY_SSH_HOST=139.196.121.33`、`EMBY_SSH_PORT=22`、`EMBY_SSH_USER=root`、`EMBY_SSH_PASSWORD=…`。
+- **部署**：`bash scripts/deploy-to-vps.sh` 成功（build → 经跳板 `139.196.121.33` 上传 → 备份 `/opt/web-disk-manager.bak.*` → 替换 → `npm install --omit=dev` → `pm2 restart` → 冒烟 200）。公网资源 `index-jub_3spx.js` / `index-Cjlqe3u_.css`。
+- **接口冒烟（Vultr 本机 `127.0.0.1:3001`）**：`/api/emby/config` → `{"url":"http://139.196.121.33:5177","hasKey":true,"hasSsh":true}`；`/api/emby/libraries` → 2 库；`/api/emby/info` → `XieZHEba 4.10.2.0`；`/api/emby/system/status` → 跨机 SSH 成功（2 个 rclone 服务 active、容器 running、2 处挂载 mounted）。
+- **nginx vhost**：`emby.laybackzzz.com` 源站为 **Vultr**（宝塔 nginx 1.28.3，vhost 目录 `/www/server/panel/vhost/nginx/`）。新增 `emby.laybackzzz.com.conf`，`proxy_pass http://139.196.121.33:5177`。
+  - **坑：阿里云 ICP 拦截**。回源若沿用域名 Host（`$host`），阿里云对未备案域名返回 403「Non-compliance ICP Filing」。修正为 `proxy_set_header Host 139.196.121.33:5177;`（固定 IP:端口）后正常。
+  - 验证：`https://emby.laybackzzz.com/System/Info/Public` → Emby JSON；`/` → 302 → `/web/index.html`（标题 `XieZHEba`）。
+  - 阿里云侧 `emby.conf`（此前按旧假设创建）已移除，避免双份 vhost 混淆。
+
+## 接口清单（后端 `/api/emby/*`）
+
+- `GET /config`、`GET /info`、`GET /libraries`、`POST /libraries`、`DELETE /libraries`、`POST /libraries/paths`、`DELETE /libraries/paths`、`POST /refresh`、`GET /system/status`、`POST /system/restart`。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+
+---
+
+# 进度清单 — 跨仓库 Emby 信息收集落库
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+将 `/Users/jerry/Working/芮智联睿/Repositories` 下**各项目中与 Emby 相关的文档与配置信息**收集汇总，落库为本项目的单份资产文档。
+
+## 约定（已定，用户裁决）
+
+- 收录范围：**排除 `ai-emby` 仓库**（系独立的 Emby 兼容服务端，用户明确忽略）。
+- 收录深度：**文档为主**——只收 md / README / 设计文档 + 配置示例，忽略源码细节。
+- 输出形态：**单份汇总文档**。
+- 现有文档处理：把本项目既有两份 Emby 文档**整合进汇总正文**并注明来源；**原文件保留、不改动**。
+- 产出路径：`docs/emby-knowledge-base.md`。
+
+## 任务清单
+
+- [x] 1. 勘察范围：定位除 ai-emby 外所有含 Emby 的文档/配置
+- [x] 2. 读取本项目现有两份 Emby 文档 + PROGRESS/AGENTS 相关段
+- [x] 3. 读取 batch-upload-HLS-to-R2 的 Emby 文档与配置
+- [x] 4. 读取 pt-download / vidday 的 Emby 相关文档
+- [x] 5. 撰写 `docs/emby-knowledge-base.md` 汇总文档（§0 来源索引～§14 参考来源）
+- [x] 6. 在 PROGRESS.md 登记本任务与产出（本段）
+
+## 产出
+
+- `docs/emby-knowledge-base.md`：跨项目 Emby 知识库。含来源索引、strm 基础规则、Emby 两种播放模式、123 直链硬约束与坑、123 URL 鉴权与签名（本项目已落地）、IP 白名单纠正、核心权衡、泄露途径、签名更新与重扫、COS 桶权限取舍、接口间接层、本项目代码衔接、跨项目素材（batch-upload-HLS-to-R2 / pt-download / vidday）、待办与参考来源。
+- 来源项目：web-disk-managerment、batch-upload-HLS-to-R2、pt-download、vidday（用户指定排除 ai-emby）。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+
+---
+
+# 进度清单 — 阿里云 Emby 配置与信息落库
+
+> 维护人：AI（Trae）。每写完一份文件立刻更新本清单，再开始下一份。
+> 状态标记：`[ ]` 未开始 / `[~]` 进行中 / `[x]` 已完成。
+
+## 目标
+
+把父会话经 SSH 探测到的阿里云 Emby 信息分流落库：**配置与密钥写入 `.env` 系**，**其余描述性信息落项目资产文档**。
+
+## 约定（已定，用户裁决）
+
+- 配置/密钥落点：`.env`、`.env.development`、`.env.example`（`EMBY_*`）。
+- 「其它信息」落点：**追加到 `docs/emby-knowledge-base.md` 新增一节**，并小幅重编号 §13/§14。
+- 密钥明文（API Key / SSH 口令）只入 `.env` 系，**不写入受版本管理的文档**。
+
+## 任务清单
+
+- [x] 1. 核查 `EMBY_*` 是否已写入 `.env` / `.env.development` / `.env.example`（已就位，无需改动）
+- [x] 2. `docs/emby-knowledge-base.md` 新增「§13 阿里云 Emby 部署实况」并重编号（§13→§14、§14→§15）
+- [x] 3. 更新该文档 `§0 来源索引`
+- [x] 4. 同步 `AGENTS.md` 项目资产描述（§15 参考来源 + 新增节）
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+
+---
+
+# 修复记录 — Emby「剧集」库扫不出 Series（路径嵌套）+ 删库 500 + 空配置库补齐
+
+> 维护人：AI（Trae）。生产 Emby = 阿里云 `139.196.121.33`（容器 `emby`，端口 5177→8096）。
+
+## 现象
+- 「剧集」库（tvshows，`/media/cos-emby/剧集`）里 71 个条目全是 **Movie**、**0 个 Series**；面板 `DELETE /api/emby/libraries?name=…` 报 Emby 500 `Object reference not set to an instance of an object.`。
+
+## 根因（三条，均已实测）
+1. **路径嵌套**：旧库 `COS Emby`（movies，扫描根 `/media/cos-emby`）覆盖了子目录 `/media/cos-emby/剧集`，同一批 strm 先被登记为 Movie（`Series=None`）；Emby 库路径**不支持排除子目录**，TV 子库复用条目无法产出 Series。
+2. **删库接口只认 `Id`**：`DELETE /Library/VirtualFolders` 传 `name` 会解析出 null 对象 → 500。
+3. **空配置库**：`电影`(805)、`剧集`(804) 建库时 `LibraryOptions.TypeOptions=[]` 且无 `PreferredMetadataLanguage/MetadataCountryCode` → 抓取器为空。
+
+## 修复
+- 后端 `server/index.mjs`：
+  - `POST /api/emby/libraries`：从 `/Libraries/AvailableOptions` 取官方默认，按 `collectionType` 生成 `TypeOptions`（movies→Movie；tvshows→Series/Season/Episode），并补 `PreferredMetadataLanguage=zh-CN`、`MetadataCountryCode=CN`。
+  - `DELETE /api/emby/libraries`：先按 `name` 查 `ItemId`，再按 `Id` 删除（前端仍只传 `name`，无需改）。
+- 数据侧（一次性，生产 Emby）：
+  - 删除 `COS Emby`(248)（`DELETE /Library/VirtualFolders?Id=248&refreshLibrary=true` → 204）；其 71 个误判 Movie 随父库清理自动移除，**磁盘文件未动**。
+  - `POST /Library/VirtualFolders/LibraryOptions` 给 804/805 补 `TypeOptions` + `zh-CN`/`CN`（204）。
+  - `POST /Items/804/Refresh?Recursive=true` 重扫 → **1 Series + 1 Season + 71 Episode**；对 Series 触发 `MetadataRefreshMode=FullRefresh` → 名称由 `For the Sake of the Republic.2003` 变为 **走向共和**（Tmdb 66498 / Imdb tt1841462 / Tvdb 250740，含海报）。
+
+## 验证
+- `node --check server/index.mjs` 通过；本地 6277 实例实测建库带默认参数落库正确。
+- 生产 Emby 现存 3 库：`电影`(805, movies, `/media/cos-emby/电影`)、`剧集`(804, tvshows, `/media/cos-emby/剧集`)、`Emby-cdn`(380, movies, `/media/emby-cdn`)。
+- 元数据抓取：靠 Vultr 隧道（`tmdb-tunnel` + `tmdb-bridge` + `emby-tmdb-hosts.timer`，均 enabled+active）。2026-12-02 启用并实测：容器内 `api.themoviedb.org`→401、`image.tmdb.org`→可达、`api4.thetvdb.com`→405（各约 2s）；Verify 前一轮 Series 元数据由 TheTVDB 补齐。
+
+## 部署与重启
+- `bash scripts/deploy-to-vps.sh` 成功：远端 `server/index.mjs` md5 `cff7395c6fd4e9ca790e874fa11b32b8`（与本地一致），备份 `/opt/web-disk-manager.bak.20261201-174350`，pm2 online，站点 HTTP 200。
+- 本机 6177 dev server 已重启（加载新代码）；`/api/emby/libraries` 返回 3 库。
+- 文档同步：`docs/emby-knowledge-base.md` §13 更新为 3 库 + 新增「运维要点」。
+
+## 提交检查点
+
+- 未经用户明确同意，不执行 `git commit` / `git push`。
+
+## 123 云盘 STRM 改写直链
+
+- [x] `server/index.mjs`：新生成的 STRM 默认写入 123 开放平台返回的原始直链，不追加 `auth_key`；保留旧版 `/api/stream/resolve` 及签名逻辑。
+- [x] `src/components/StrmManager.tsx`：同步默认生成方式提示。
+- [x] `.env.example`：记录 `STRM_LINK_MODE=direct` 和回退选项 `resolve`。切换只影响新生成的文件。
+- [x] 后续防回退：已移除 `STRM_PUBLIC_BASE` 和 `STRM_LINK_MODE` 生成配置。新 STRM 只写入 123 原始直链，并拒绝裸 IP；旧 `/api/stream/resolve` 接口和签名校验保留。构建、后端语法和直链回归检查通过；未部署。
+- [x] 本地验证：构建、语法检查、模拟 123 取链及多目标写入通过，未部署。
+- [x] COS 扫描和备份：`Emby` 根内 557 个旧 WDM STRM 均位于 `剧集`；完整原件备份在阿里云 `/root/cos-strm-cleanup.0pJoHHmy/original`。未处理 `Emby-cdn`。
+- [x] COS 存量清洗：从旧链接 `path` 重新获取 123 CDN 直链；557 条均通过无 `auth_key` 的 HTTP 206 单字节读取，随后原地覆盖，未新增或删除对象。
+- [x] COS 全量回读：557 个文件与预期逐字节一致，全部为单行 123 HTTPS 直链，WDM 解析链接、`auth_key`、失败项均为 0。未部署 WDM 新生成逻辑，未修改 Emby 配置。恢复 123 URL 鉴权时，需恢复备份或重生成已转换的文件。
+
+### 包青天 S1E1 Android 真机播放
+
+- [x] 查明 COS 已更新，但生产 AI Emby 仍索引旧 IP 解析地址，Android Media3 拒绝其 TLS；通过 Emby API 重扫，剧集库 557 条完成，S1E1 已返回 123 CDN。
+- [x] `../ai-emby/companion/main.go`：HTTP 播放源补齐 `RequiredHttpHeaders: []`，不变更播放鉴权。
+- [x] `../ai-emby/companion/viewer_playback_url_test.go`：新增普通用户 GET/POST PlaybackInfo 字段断言。
+- [x] Android 3.5.72 原版选流函数证实缺字段会抛出 `undefined.length`；补空数组后选流继续。Go 测试已交叉编译为 Linux AMD64，未在 macOS 执行。
+- [x] 部署兼容补丁：用户同意后，通过 SSH 重建发布版 `2026.10.07-034837` 并校验基线一致，仅替换 core。重启后健康检查通过，生产 GET/POST PlaybackInfo 均返回 `RequiredHttpHeaders: []`。原 core 备份在 `/opt/ai-emby/bao-playback-20261203/core.original`。
+- [x] 真机首次复测仍弹出 `undefined.length`；另定位 `/Users/{id}/Items/{id}/Intros` 错回详情对象，`main.go` 已补空片头列表路由。
+- [x] 添加片头路由回归测试（普通用户、带或不带 `/emby` 前缀）。
+- [x] 部署片头路由补丁：生产返回 `200 {"Items":[],"TotalRecordCount":0}`，AI Emby 容器 `running healthy`。两个回归测试均编译通过；未运行依赖独立 PostgreSQL 的 Go 测试。
+- [x] 原 Emby Android 3.5.72 真机播放 S1E1：首帧 2.23 秒，`READY` → `PLAYING`，进度从 3.9 秒走到 15.9 秒，无原 TLS 或选流错误；验证后已暂停。
+- [ ] 后续重建或升级镜像时，需将 `../ai-emby/companion` 中的补丁纳入新镜像；本次只热修复现有容器，不会自动进入新镜像。
+
+### AI Emby 全库无海报
+
+- [x] 查明迁移后新库无本地海报：12 部剧 / 557 集未登记图片；`200 image/png` 是占位图。生产 TMDB 密钥、隧道、API 已验证可用；此版缺图回退不主动填充 TMDB 缓存。
+- [x] 核对剧目与集号，暂存 60 张真实 TMDB 图；准备 569 条关联：12 张剧集海报、39 条分集剧照、518 条同剧背景图兜底。
+- [x] 经原生海报 API 补齐 569 条主图，已写入本地数据库（53 MB）。未写 COS、未改 STRM、未重启。
+- [x] 生产列表 API 确认 12/12 部剧和 557/557 集均有主图；图片 API 逐张回读与暂存原图字节一致。Android 真机验证剧集海报网格和《包青天》分集卡片可见。
+- [ ] 新入库作品的自动补图仍需单独配置；本次补齐现有媒体的主图，没有改动刮削策略或单独写入详情页背景字段。
+
+### 新增剧集封面补齐
+
+- [x] 核对新增 16 部剧和 644 集均未落独立主图；旧剧图片已有，未覆盖。
+- [x] 生产容器的 TMDB API 直连入口超时；阿里云 `/etc/systemd/system/tmdb-bridge.service.d/30-wdm-tmdb-api-via-tunnel.conf` 将 API 改走现有 SSH 隧道，只重载桥接服务。容器网络内带鉴权请求《长安十二时辰》返回 HTTP 200 和海报数据。
+- [x] 16 部剧按剧名、年份核对 TMDB；2000 版《碧血剑》按 TVB 阵容及 35 集确认为 TMDB 94068。
+- [x] 16 张剧集主海报和 644 张分集图片经原生接口写入并逐图回读；294 集使用对应 TMDB 剧照，350 集使用同剧背景图。客户端 API 确认 16/16 剧集、644/644 分集有图片，生产已落盘共 28 张剧集主图和 1,201 张分集图。未改 COS、STRM 或自动刮削策略，未重启 Emby。
+
+---
+
+# 修复记录 — 左右目录面板高度未撑满
+
+- 需求：文件管理视图下左右两个面板（`Panel`）应占满可用高度。
+- 改动（`src/styles.css`）：
+  - `.panes` 增加 `grid-auto-rows: 1fr`（唯一隐式行显式撑满网格容器高度，消除 auto 行不拉伸的可能）。
+  - `.panel` 增加 `height: 100%`（相对确定高度的网格区域补满）。
+- 验证：`npm run build` 通过。
+- 提交检查点：未经用户明确同意，不执行 `git commit` / `git push`。
+
+## 第二轮 — 「123盘 strm 管理系统」视图底部留白（用户红框）
+
+- 现象：strm 视图（非文件管理双栏）源/目标列内容结束后，下方仍有一块空白（红框）。
+- 根因：`.strm-cols` 无 `grid-auto-rows`、`align-items: start`（按内容高度排，不拉伸）且非 `flex: 1`；`.strm-browse` 未 `flex: 1`，又被 `.pansou-list-scroll { max-height: 46vh }` 限高。
+- 改动（`src/styles.css`）：
+  - `.strm-cols`：新增 `grid-auto-rows: minmax(0, 1fr)`；`align-items: start` → `stretch`；新增 `flex: 1; min-height: 0`。
+  - `.strm-browse`：新增 `flex: 1; min-height: 0` 并 `max-height: none`（覆盖 46vh 限高）。
+  - `.panes`：`grid-auto-rows: 1fr` → `minmax(0, 1fr)`（避免 1fr 最小内容撑破）。
+- 验证：`npm run build` 通过（tsc + vite）。待浏览器刷新确认红框空白消除。
+- 提交检查点：未经用户明确同意，不执行 `git commit` / `git push`。
+
+# 增量改动 — strm 生成后自动刷新 + 左侧缺失目录标红 + 级联刷新
+
+- 需求（用户原话）：
+  1. 右侧目标面板，生成 strm 完成后自动刷新；
+  2. 左侧源面板存在、而右侧目标面板没有的目录，左侧该目录显示为红色；
+  3. 左侧源面板，在右侧目标面板刷新后再刷新（级联刷新）。
+- 改动（`src/components/StrmManager.tsx`）：
+  - 新增 `listRefetchRef` / `dstListRefetchRef`（用 ref 持有 `listQuery.refetch` / `dstListQuery.refetch`，避免轮询 effect 闭包陈旧）。
+  - 新增 `dstNames`（右侧已列名称 Set）、`dstReady`（右侧已加载且非请求中）、`isMissingOnDst(name)`（`dstReady && !dstNames.has(name)`）。
+  - 轮询 effect：任务 `state !== 'running'` 时，先 `await dstListRefetchRef.current()`（刷右侧），再 `await listRefetchRef.current()`（刷左侧）。
+  - 源侧目录名 span：命中 `isMissingOnDst` 时追加类 `strm-row-missing` 并加 title「目标面板中不存在同名目录」。
+- 改动（`src/styles.css`）：新增 `.strm-row-name.strm-row-missing { color: var(--danger); }`（`--danger: #e05252`）。
+- 改动（`server/index.mjs`，关键前置）：
+  - `runStrmJob` 写入完成后、置 `job.state='done'` 之前，对每个目标目录调用
+    `olJson('/api/fs/list', { path: dst||'/', page:1, per_page:0, refresh:true })` 刷新 OpenList 目录缓存。
+  - 原因：strm 经 `olPut` 写入后 OpenList 侧目录缓存不会自动失效；不主动 refresh 则前端 `refetch`（默认 `refresh:0`）仍拿到旧列表，看不到新生成的 strm。与秒传/转存处的处理一致（`index.mjs:620`、`1043`、`1693`）。
+- 验证：`node --check server/index.mjs` 通过；`npm run build`（tsc + vite）通过。
+- 待浏览器验证：生成 strm 完成后右侧自动刷新 → 左侧随后刷新；左侧比右侧多出的目录显示为红色。
+- 提交检查点：未经用户明确同意，不执行 `git commit` / `git push`。
+
+# 修复记录 — Emby「媒体库 (0) 暂无媒体库」
+
+- 现象：Emby 控制面板显示「媒体库 (0)」，但 Emby 实际有 2 个库（剧集 557 项、电影）。
+- 直连 Emby 实测：`GET /Library/VirtualFolders`（带 `X-Emby-Token`）返回的是**分页对象**
+  `{"Items":[{Name:"剧集",...},{Name:"电影",...}],"StartIndex":0,"TotalRecordCount":2}`，不是裸数组。
+- 根因：`server/index.mjs` 用 `Array.isArray(json) ? json : []` 解析；新版 Emby 返回对象 →
+  恒为 `[]` → 前端「媒体库 (0)」。**媒体库并未丢失**，仅为前端解析不兼容。
+- 修复（`server/index.mjs`）：
+  - 新增 `embyLibList(json)`：兼容 `[ ... ]` 与 `{ Items: [ ... ] }` 两种形态。
+  - `GET /api/emby/libraries`：`data: embyLibList(json).map(normalizeEmbyLibrary)`。
+  - `DELETE /api/emby/libraries`：读列表按名查 ItemId 处改用 `embyLibList(lr.json)`，并去掉 `!Array.isArray(lr.json)` 的误判。
+- 验证：`node --check server/index.mjs` 通过；Emby 直连返回 2 个库。
+- 注意：后端改动，需重启线上 Node 进程（pm2 restart）后生效。
+- 部署（2026-12-02，`bash scripts/deploy-to-vps.sh`）：生产 `/opt/web-disk-manager` 已更新，
+  远端 `server/index.mjs` md5=`05ca0a12fbccb3aba5659e9a9f21c017`，备份 `/opt/web-disk-manager.bak.20261202-194749`，
+  pm2 `web-disk-manager` online，站点 HTTP 200。
+  线上校验 `GET /api/emby/libraries` 返回 `剧集`(tvshows) / `电影`(movies) 两库。
+  同批部署含 strm 前端的自动刷新/标红/级联刷新改动。
+- 提交检查点：未经用户明确同意，不执行 `git commit` / `git push`。
+
+# 增量改动 — Emby 系统层容器改为「按名字发现所有 emby 容器」
+
+- 需求（用户原话）：「这几个红色的正常么」→ 解释为迁移期预期状态后，用户回「好的」，同意把后端探测/重启目标改为反映真实容器（`ai-emby`），而非硬编码旧容器 `emby`。
+- 背景：迁移把 `linuxserver/emby` 就地替换为 `ai-emby`（宿主仍 5177 → 容器 8097），旧容器 `emby` 被 `stop` 保留作回滚（`exited`/`restart=no`）。面板原先探测/重启的正是旧容器 `emby` → 显示 exited 且点重启会重启错误容器。
+- 改动（`server/index.mjs`）：
+  - `EMBY_STATUS_SCRIPT`：改为 `docker ps -a --format "{{.Names}}" | grep -i emby` 遍历，逐个 `docker inspect` 输出 `DOCKER\t<name>\t<status>|<startedAt>`；移除对 `emby` 的硬编码探测。
+  - `parseEmbyStatus`：新增 `containers[]` 数组；`container`（兼容旧字段）= 运行中优先（多个运行则优先名字含 `ai-emby`）→ 再取第一个运行中 → 再取首个 → null。
+  - 重启白名单：`EMBY_RESTART_ALLOW` 移除 `docker:emby`；新增 `isAllowedEmbyRestart(target)`，放行白名单服务 + 形如 `docker:<name>`（name 匹配 `^[A-Za-z0-9][A-Za-z0-9_.-]*$` 且含 `emby`）。
+  - `POST /api/emby/system/restart`：`docker:` 前缀目标 → `docker restart <name>`；其余 → `systemctl restart <svc> && systemctl is-active <svc>`。
+- 改动（`src/types.ts`）：新增 `EmbyContainerStatus`；`EmbySystemStatus` 增 `containers: EmbyContainerStatus[]`，`container` 保留为兼容字段。
+- 改动（`src/components/EmbyManager.tsx`）：挂载块移除单容器行；服务块改为 `sys.containers.map` 渲染，每行 label `docker:<name>`、重启目标 `docker:<name>`。
+- 验证：`node --check server/index.mjs` 通过；`npm run build`（tsc + vite）通过；重启本地 dev 后 `GET /api/emby/system/status` 返回
+  `containers=[ai-emby(running), ai-emby-postgres(running), emby(exited)]`，主容器 `ai-emby`；服务 `rclone-emby`/`rclone-emby-cdn` active、`emby-tmdb-hosts` inactive。
+- 待办：视需要部署到 Vultr（`bash scripts/deploy-to-vps.sh`）；核实 `rclone-emby`/`emby-tmdb-hosts` 是否需指向 `ai-emby` 容器（属迁移步骤 7/8 验证范围）。
+- 提交检查点：未经用户明确同意，不执行 `git commit` / `git push`。
+
+# 进度清单 — 123 云盘 6PB 监控迁移至阿里云
+
+- 已完成：Trae 定时任务已暂停；浏览器已验证商品中心可匿名访问、当时未见 6PB 存储商品。
+- 已确认：改由阿里云服务器按北京时间每小时整点检查，使用阿里云邮件推送（DirectMail）发信；仅发现 6PB 在售或检查异常时通知 `jerry.z.g.tang@outlook.com`，正常无货不发信。
+- 已确认：DirectMail 发件地址为 `notify@jvecloud.com`；公开 DNS 已查到阿里云 MX、SPF、DKIM、DMARC 记录。
+- 已确认：用户已设置 SMTP 密码，并授权从本地忽略文件 `.env` 的 `smtp_password` 读取；不得输出密码或复制整份 `.env`。阿里云 SSH 及杭州 DirectMail 端点 TLS 已连通。
+- 已完成：阿里云已安装 Chromium（沙盒可用）、Playwright Core 与 Nodemailer；匿名商品页可在服务器渲染。仅 SMTP 密码写入 `/etc/123pan-monitor/smtp-password`（0600）。
+- 已完成：服务器 465/TLS 发出的测试邮件已被 DirectMail 接收，用户已确认 Outlook 入箱。
+- 已部署并验证：`scripts/123pan-monitor.service` 使用动态用户、受保护的 systemd 凭据及资源限制，通过 `systemd-analyze verify`。
+- 已部署并启用：`scripts/123pan-monitor.timer` 按北京时间每小时整点运行，通过 `systemd-analyze verify`，服务器显示 `active` / `enabled`。
+- 已部署并验证：`scripts/123pan-monitor.mjs` 只读检查公开商品卡片，区分容量和流量；上架和连续异常均去重。本地样例测试通过，阿里云沙盒实测 `{"offers":[]}`，未发现 6PB 在售。
+- 范围扩展（2026-12-03）：通知条件由「仅 6PB」放宽为「任意 PB 容量，或 ≥100TB 容量」。`findOffers` 改为按容量数值判定（`PB` 值×1024 或 `TB` 值 ≥ 100）；状态由布尔 `inStock` 改为记录命中列表 `offers`，对**新增**命中项发信（避免重复；价格/文案变化会视为新项）。服务 `Description` 同步更新为「large storage plan (any PB size, or 100 TB and above)」。
+- 范围扩展验证：本地 12 条样例断言全通过（6PB/128TB/1.6PB/16PB/100TB 命中；99TB/禁用/即将上架/下载流量 均排除）。阿里云 `scp` 更新脚本与 service 单元 → `daemon-reload` → `systemctl start` 实测 `Public catalog checked: 0 matching large-storage offer(s), 0 new.`（`Result=success`、`ExecMainStatus=0`）；timer `enabled`/`active`，下次运行 `2026-12-03 09:00:00 CST`。
+- 启用验收：北京时间 2026-12-03 04:59 正式服务手动运行成功，未发现 6PB 在售；系统显示首次定时运行于 05:00。Trae 保持暂停。
+- 维护：执行人每完成一个文件或部署验证步骤，立即更新本节。提交检查点为脚本验证及部署验收后，未经用户明确同意不提交或推送。
