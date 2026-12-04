@@ -140,6 +140,58 @@ function mutationErrorText(err: unknown): string {
   return String((e as { message?: unknown }).message ?? '未知错误')
 }
 
+type DeleteProgress = {
+  names: string[]
+  done: number
+  running: boolean
+  error?: string
+}
+
+function DeleteProgressDialog({ job, side, onClose }: { job: DeleteProgress; side: Side; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const dialog = ref.current
+    dialog?.showModal()
+    return () => dialog?.close()
+  }, [])
+
+  const titleId = `delete-progress-title-${side}`
+  const current = job.names[job.done]
+
+  return (
+    <dialog
+      ref={ref}
+      className="modal delete-dialog"
+      aria-labelledby={titleId}
+      onCancel={(event) => { event.preventDefault(); onClose() }}
+    >
+      <div className="modal-title" id={titleId}>删除进度</div>
+      <div className={job.error ? 'delete-error' : 'modal-message'} role="status">
+        {job.error || (job.running ? '正在删除，请等待后端确认…' : '删除完成')}
+      </div>
+      <div className="delete-progress-line">
+        <strong>总进度</strong>
+        <span>已确认删除 {job.done} / {job.names.length} 项</span>
+      </div>
+      <progress aria-label="删除总进度" max={job.names.length} value={job.done} />
+      {current !== undefined && (
+        <section className="delete-current" aria-label="当前删除项">
+          <strong>{job.running ? '当前删除项' : '未确认删除的项目'}</strong>
+          <div className="delete-name" title={current}>{current}</div>
+          {job.running && <progress aria-label="当前删除项处理中" />}
+          <div className="modal-hint">
+            {job.running ? '目录内部的删除进度不可用。' : '请刷新目录核对当前项，再决定是否重试。'}
+            {!job.running && job.done + 1 < job.names.length && ' 后续项目未发起删除。'}
+          </div>
+        </section>
+      )}
+      <div className="modal-actions">
+        <button className="btn" onClick={onClose}>{job.running ? '后台继续' : '关闭'}</button>
+      </div>
+    </dialog>
+  )
+}
+
 export default function Panel({ side }: { side: Side }) {
   const dispatch = useAppDispatch()
   const panel = useAppSelector((s) => s.panels[side])
@@ -220,6 +272,9 @@ export default function Panel({ side }: { side: Side }) {
   const [reuseMsg, setReuseMsg] = useState<string | null>(null)
   const [transferMsg, setTransferMsg] = useState<string | null>(null)
   const [rcloneMsg, setRcloneMsg] = useState<string | null>(null)
+  const [deleteJob, setDeleteJob] = useState<DeleteProgress | null>(null)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const deletePending = useRef(false)
   const [reuseMdOpen, setReuseMdOpen] = useState(false)
   const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean } | null>(null)
   const [md5Dialog, setMd5Dialog] = useState<{ name: string; md5: string; copied: boolean; size: number } | null>(null)
@@ -401,16 +456,37 @@ export default function Panel({ side }: { side: Side }) {
   }
 
   const doDelete = async () => {
+    if (deletePending.current) {
+      if (deleteJob?.running) setDeleteOpen(true)
+      return
+    }
     if (!selectedNames.length) return
-    const ok = await confirm({
-      title: '删除确认',
-      message: `确定删除选中的 ${selectedNames.length} 项？此操作不可恢复。`,
-      okText: '删除',
-      danger: true,
-    })
-    if (!ok) return
-    const res = await remove({ dir: panel.path, names: selectedNames })
-    if ('error' in res) setError('删除失败')
+    const names = [...selectedNames]
+    const dir = panel.path
+    deletePending.current = true
+    let done = 0
+    try {
+      const ok = await confirm({
+        title: '删除确认',
+        message: `确定删除选中的 ${names.length} 项？此操作不可恢复。`,
+        okText: '删除',
+        danger: true,
+      })
+      if (!ok) return
+      setError(null)
+      setDeleteJob({ names, done, running: true })
+      setDeleteOpen(true)
+      for (const name of names) {
+        const result = await remove({ dir, names: [name] }).unwrap()
+        if (result.code !== 200) throw new Error(result.message || `OpenList 返回 ${result.code}`)
+        done++
+        setDeleteJob({ names, done, running: done < names.length })
+      }
+    } catch (e) {
+      setDeleteJob({ names, done, running: false, error: `删除已停止：${mutationErrorText(e)}` })
+    } finally {
+      deletePending.current = false
+    }
   }
 
   // feral(SFTP) → R2(S3)：走 rclone 在源服务器本机直传（数据不经 VPS）
@@ -796,7 +872,7 @@ export default function Panel({ side }: { side: Side }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!isActive) return
+      if (!isActive || document.querySelector('.delete-dialog[open]')) return
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
       const a = actionsRef.current
@@ -920,7 +996,7 @@ export default function Panel({ side }: { side: Side }) {
         <button className="ico" title="重命名 (F2)" disabled={selectedNames.length !== 1} onClick={() => void doRename()}>
           重命名
         </button>
-        <button className="ico" title="删除 (F8)" disabled={!selectedNames.length} onClick={() => void doDelete()}>
+        <button className="ico" title="删除 (F8)" disabled={!selectedNames.length || deleteJob?.running} onClick={() => void doDelete()}>
           删除
         </button>
         <button
@@ -1042,6 +1118,18 @@ export default function Panel({ side }: { side: Side }) {
       {transferMsg && <div className="panel-busy">{transferMsg}</div>}
       {reuseMsg && <div className="panel-busy">{reuseMsg}</div>}
       {rcloneMsg && <div className="panel-busy">{rcloneMsg}</div>}
+      {deleteJob && deleteOpen && (
+        <DeleteProgressDialog job={deleteJob} side={side} onClose={() => {
+          setDeleteOpen(false)
+          if (!deleteJob.running) setDeleteJob(null)
+        }} />
+      )}
+      {deleteJob && !deleteOpen && (
+        <button className="panel-busy delete-reopen" onClick={() => setDeleteOpen(true)}>
+          删除：{deleteJob.running ? '查看删除进度' : deleteJob.error ? '查看失败详情' : '查看完成结果'}
+          （{deleteJob.done}/{deleteJob.names.length}）
+        </button>
+      )}
       {reuseMdOpen && (
         <ReuseMd5Dialog onClose={() => setReuseMdOpen(false)} onConfirm={(v) => void doReuseByMd5(v)} />
       )}
