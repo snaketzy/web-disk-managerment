@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import EmbyManager from './components/EmbyManager'
 import MountManager from './components/MountManager'
 import Panel from './components/Panel'
 import ResourceManager from './components/ResourceManager'
@@ -7,7 +8,7 @@ import TaskBar from './components/TaskBar'
 import { useGetConfigQuery } from './features/fs/api'
 import { PromptProvider } from './ui/PromptDialog'
 
-type View = 'resources' | 'files' | 'mounts' | 'strm'
+type View = 'resources' | 'files' | 'mounts' | 'strm' | 'emby'
 
 /** 底部功能条（类似 Total Commander 的功能键按钮行） */
 const FN_KEYS: { key: string; label: string }[] = [
@@ -59,6 +60,12 @@ export default function App() {
             >
               123盘strm管理系统
             </button>
+            <button
+              className={`tab${view === 'emby' ? ' tab-active' : ''}`}
+              onClick={() => setView('emby')}
+            >
+              Emby 控制面板
+            </button>
           </nav>
           <span className="app-hint">
             {config ? `OpenList: ${config.openlistUrl}${config.hasToken ? '' : '（未配置令牌）'}` : ''}
@@ -74,8 +81,10 @@ export default function App() {
             </>
           ) : view === 'mounts' ? (
             <MountManager />
-          ) : (
+          ) : view === 'strm' ? (
             <StrmManager />
+          ) : (
+            <EmbyManager />
           )}
         </main>
         <TaskBar />

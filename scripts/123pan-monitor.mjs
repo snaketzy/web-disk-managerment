@@ -6,32 +6,23 @@ const url = 'https://yun.123pan.cn/member?tabKey=1&productKey=vip&source_page=vi
 const sender = 'notify@jvecloud.com';
 const recipient = 'jerry.z.g.tang@outlook.com';
 const capacityHeading = '\u81ea\u7528\u7a7a\u95f4\u5bb9\u91cf';
-const price = /\u00a5\s*\d/;
-const flow = /\u6d41\u91cf|\u5e26\u5bbd/;
-const unavailable = /\u5df2\u4e0b\u67b6|\u5df2\u552e\u7f44|\u6682\u672a\u5f00\u552e|\u5373\u5c06\u4e0a\u67b6|\u656c\u8bf7\u671f\u5f85|\u9884\u544a/;
-const capacity = /(\d+(?:\.\d+)?)\s*(PB|TB)(?![a-z0-9])/gi;
 
-// A capacity is "large" when it is any PB size or 100 TB and above.
-function largeCapacity(text) {
-  for (const match of text.matchAll(capacity)) {
-    const tb = match[2].toUpperCase() === 'PB' ? Number(match[1]) * 1024 : Number(match[1]);
-    if (tb >= 100) return true;
-  }
-  return false;
-}
-
-export function findOffers(cards) {
-  const normalized = cards.map(card => ({ ...card, text: card.text.normalize('NFKC').trim() }))
-    .filter(card => price.test(card.text));
-  if (!normalized.some(card => card.kind === 'package') ||
-      !normalized.some(card => card.heading === capacityHeading)) {
+// Snapshot the visible product cards as stable, human-readable strings so that
+// any catalog change (added/removed card, price or wording) can be detected by
+// diffing one run against the previous one.
+export function snapshot(cards) {
+  if (!cards.some(card => card.kind === 'package') ||
+      !cards.some(card => card.heading === capacityHeading)) {
     throw new Error('Public package or storage cards did not load');
   }
 
-  return [...new Set(normalized.filter(({ heading, text, disabled }) => {
-    if (disabled || unavailable.test(text) || flow.test(heading)) return false;
-    return text.split('\n').some(line => !flow.test(line) && largeCapacity(line));
-  }).map(card => card.text))];
+  const lines = cards.filter(card => card.text.trim()).map(card => {
+    const heading = card.heading.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    const text = card.text.normalize('NFKC')
+      .replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
+    return `${card.disabled ? '[\u4e0d\u53ef\u7528] ' : ''}${heading ? `${heading}\uff1a` : ''}${text}`;
+  });
+  return [...new Set(lines)].sort();
 }
 
 async function inspect() {
@@ -55,7 +46,7 @@ async function inspect() {
       return !!section?.querySelector('[class*="timeItem___"]') &&
         !!document.querySelector('button[class*="packageCard___"]');
     }, capacityHeading, { timeout: 20000 });
-    return findOffers(await page.evaluate(() =>
+    return snapshot(await page.evaluate(() =>
       [...document.querySelectorAll('button[class*="packageCard___"], [class*="timeItem___"]')]
         .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
         .map(el => ({
@@ -83,15 +74,15 @@ async function send(subject, body) {
 
 async function main() {
   const checkOnly = process.argv[2] === '--check';
-  let offers;
+  let current;
   let error;
   try {
-    offers = await inspect();
+    current = await inspect();
   } catch (e) {
     error = e instanceof Error ? e.message.split('\n')[0] : 'Unknown catalog failure';
   }
   if (checkOnly) {
-    console.log(JSON.stringify(error ? { error } : { offers }));
+    console.log(JSON.stringify(error ? { error } : { snapshot: current }));
     if (error) process.exitCode = 1;
     return;
   }
@@ -105,26 +96,34 @@ async function main() {
     timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short',
   }).format(new Date());
 
-  const previousOffers = Array.isArray(previous.offers) ? previous.offers : [];
+  // A missing snapshot means this is the very first run: record a baseline
+  // instead of reporting the whole catalog as new.
+  const previousSnapshot = Array.isArray(previous.snapshot) ? previous.snapshot : null;
   if (error) {
     console.error(`Catalog check failed: ${error}`);
     if (!previous.error) {
-      await send('123 Pan storage monitor: check failed',
+      await send('123 Pan catalog monitor: check failed',
         `The public catalog could not be verified. This does not establish availability.\n${error}\n${now} (Beijing)\n${url}`);
     }
     process.exitCode = 1;
+  } else if (previousSnapshot === null) {
+    console.log(`Public catalog checked: baseline recorded with ${current.length} product card(s).`);
   } else {
-    const fresh = offers.filter(offer => !previousOffers.includes(offer));
-    console.log(`Public catalog checked: ${offers.length} matching large-storage offer(s), ${fresh.length} new.`);
-    if (fresh.length) {
-      await send('123 Pan: large storage offer found',
-        `The public catalog lists a large storage offer (any PB size, or 100 TB and above):\n\n${fresh.join('\n\n')}\n\n${now} (Beijing)\n${url}`);
+    const added = current.filter(item => !previousSnapshot.includes(item));
+    const removed = previousSnapshot.filter(item => !current.includes(item));
+    console.log(`Public catalog checked: ${current.length} product card(s), ${added.length} added, ${removed.length} removed.`);
+    if (added.length || removed.length) {
+      await send('123 Pan catalog changed',
+        'The public catalog content changed:\n\n' +
+        (added.length ? `Added:\n${added.join('\n\n')}\n\n` : '') +
+        (removed.length ? `Removed:\n${removed.join('\n\n')}\n\n` : '') +
+        `${now} (Beijing)\n${url}`);
     }
   }
 
-  // Keep the last successful offer list through transient catalog failures.
+  // Keep the last successful snapshot through transient catalog failures.
   await writeFile(`${path}.tmp`, JSON.stringify({
-    offers: error ? previousOffers : offers, error: Boolean(error),
+    snapshot: error ? previousSnapshot : current, error: Boolean(error),
   }), { mode: 0o600 });
   await rename(`${path}.tmp`, path);
 }

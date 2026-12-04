@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   useAdminStoragesQuery,
   useConnectPansouMutation,
   useCreatePansouSubscriptionMutation,
   useDeletePansouResourceMutation,
   useDeletePansouSubscriptionMutation,
+  useGetPansouHotChartsQuery,
   useGetPansouResourcesQuery,
   useGetPansouSettingsQuery,
   useGetPansouSubscriptionsQuery,
@@ -17,8 +18,10 @@ import {
   useCheckPan123ExistsMutation,
   useUpdatePansouResourceMutation,
   useUpdatePansouSubscriptionMutation,
+  type PansouHotSource,
 } from '../features/fs/api'
 import { usePrompt } from '../ui/PromptDialog'
+import Pan168Search from './Pan168Search'
 import type {
   Pan123ShareData,
   Pan123ShareFile,
@@ -131,7 +134,20 @@ function CloudPicker({ cloudTypes, value, onChange }: CloudPickerProps) {
   )
 }
 
-type PansouView = 'search' | 'subscriptions' | 'resources'
+const PANSOU_TABS = [
+  ['search', '搜索资源'],
+  ['subscriptions', '我的订阅'],
+  ['resources', '资源索引'],
+  ['hot', '热搜资源'],
+] as const
+
+type PansouView = typeof PANSOU_TABS[number][0]
+
+const HOT_CHART_TABS = [
+  ['pan168', '绿洲9号'],
+  ['iqiyi', '爱奇艺'],
+  ['tencent', '腾讯视频'],
+] as const
 
 /** 触发「转存到123」的资源信息 */
 interface TransferTarget {
@@ -141,7 +157,37 @@ interface TransferTarget {
 }
 
 export default function ResourceManager() {
+  const [provider, setProvider] = useState<'pansou' | 'pan168'>('pansou')
+
+  return (
+    <div className="pansou-view">
+      <div className="pansou-toolbar">
+        <div className="pansou-tabs" role="group" aria-label="资源搜索来源">
+          {(['pansou', 'pan168'] as const).map((name) => (
+            <button
+              type="button"
+              key={name}
+              aria-pressed={provider === name}
+              className={`pansou-tab${provider === name ? ' pansou-tab-active' : ''}`}
+              onClick={() => setProvider(name)}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+      </div>
+      <PansouManager hidden={provider !== 'pansou'} />
+      <div className="resource-provider-panel" hidden={provider !== 'pan168'}>
+        <Pan168Search />
+      </div>
+    </div>
+  )
+}
+
+function PansouManager({ hidden }: { hidden: boolean }) {
   const [view, setView] = useState<PansouView>('search')
+  const [hotKeywords, setHotKeywords] = useState<string[] | null>(null)
+  const [hotSource, setHotSource] = useState<PansouHotSource>('pan168')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [subFormOpen, setSubFormOpen] = useState(false)
   const [transferTarget, setTransferTarget] = useState<TransferTarget | null>(null)
@@ -155,16 +201,18 @@ export default function ResourceManager() {
     setTransferTarget({ url: item.url, password: item.password, title: item.title })
 
   return (
-    <div className="pansou-view">
+    <div className="resource-provider-panel" hidden={hidden}>
       <div className="pansou-toolbar">
         <div className="pansou-tabs">
-          {(['search', 'subscriptions', 'resources'] as PansouView[]).map((v) => (
+          {PANSOU_TABS.map(([v, label]) => (
             <button
               key={v}
+              type="button"
+              aria-pressed={view === v}
               className={`pansou-tab${view === v ? ' pansou-tab-active' : ''}`}
-              onClick={() => setView(v)}
+              onClick={() => { setHotKeywords(null); setView(v) }}
             >
-              {v === 'search' ? '搜索资源' : v === 'subscriptions' ? '我的订阅' : '资源索引'}
+              {label}
             </button>
           ))}
         </div>
@@ -182,6 +230,7 @@ export default function ResourceManager() {
       <div className="pansou-body">
         {view === 'search' && (
           <SearchView
+            initialKeywords={hotKeywords}
             cloudTypes={cloudTypes}
             sources={sources}
             configured={!!settings?.url}
@@ -198,6 +247,13 @@ export default function ResourceManager() {
           />
         )}
         {view === 'resources' && <ResourcesView cloudTypes={cloudTypes} onTransfer123={openTransfer} />}
+        {view === 'hot' && (
+          <HotChartsView
+            source={hotSource}
+            onSourceChange={setHotSource}
+            onSearch={(titles) => { setHotKeywords(titles); setView('search') }}
+          />
+        )}
       </div>
       {settingsOpen && <SettingsDialog initial={settings} onClose={() => setSettingsOpen(false)} />}
       {transferTarget && <Transfer123Dialog item={transferTarget} onClose={() => setTransferTarget(null)} />}
@@ -205,7 +261,77 @@ export default function ResourceManager() {
   )
 }
 
+function HotChartsView({ source, onSourceChange, onSearch }: {
+  source: PansouHotSource
+  onSourceChange: (source: PansouHotSource) => void
+  onSearch: (titles: string[]) => void
+}) {
+  const chartsQ = useGetPansouHotChartsQuery(source, { refetchOnMountOrArgChange: 600 })
+  const data = chartsQ.currentData?.data
+
+  return (
+    <div className="pansou-section">
+      <div className="hot-source-bar">
+        <span className="hot-source-label" aria-hidden="true">榜单来源</span>
+        <div className="hot-source-options" role="group" aria-label="影视热榜来源">
+          {HOT_CHART_TABS.map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={source === key}
+              onClick={() => onSourceChange(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {chartsQ.isFetching && !data && <div className="pansou-empty" role="status">正在加载影视热榜…</div>}
+      {chartsQ.isError && (
+        <div className="pansou-notice" role="alert">
+          {extractError(chartsQ.error)}
+          <button type="button" className="link-btn" disabled={chartsQ.isFetching} onClick={() => void chartsQ.refetch()}>
+            重试
+          </button>
+        </div>
+      )}
+      {data && (
+        <>
+          <div className="pansou-hint">榜单来源：{data.source}。点击片名，在 PanSou 搜索网盘资源。</div>
+          {data.charts.map(({ name, titles }) => (
+            <section className="pansou-list" key={name} aria-label={name}>
+              <div className="pansou-list-head">
+                <div className="pansou-row">
+                  <span>{name}</span>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    aria-label={`搜索${name}全部热词`}
+                    onClick={() => onSearch(titles)}
+                  >
+                    搜索
+                  </button>
+                </div>
+              </div>
+              <div className="pansou-card">
+                <div className="pansou-chips">
+                  {titles.map((title, index) => (
+                    <button type="button" className="chip" key={title} onClick={() => onSearch([title])}>
+                      {index + 1}. {title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+          ))}
+        </>
+      )}
+    </div>
+  )
+}
+
 interface SearchViewProps {
+  initialKeywords: string[] | null
   cloudTypes: Record<string, string>
   sources: Record<string, string>
   configured: boolean
@@ -213,16 +339,37 @@ interface SearchViewProps {
   onTransfer123: (item: { url: string; password: string; title: string }) => void
 }
 
-function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfer123 }: SearchViewProps) {
+interface SearchResultGroup {
+  keyword: string
+  items: PansouResourceItem[]
+  error?: string
+}
+
+function uniqueResourceLinks(items: PansouResourceItem[]): PansouResourceItem[] {
+  const byUrl = new Map<string, PansouResourceItem>()
+  for (const item of items) {
+    const previous = byUrl.get(item.url)
+    if (!previous || (!previous.password && item.password)) byUrl.set(item.url, item)
+  }
+  return [...byUrl.values()]
+}
+
+function SearchView({ initialKeywords, cloudTypes, sources, configured, onOpenSettings, onTransfer123 }: SearchViewProps) {
   const { prompt } = usePrompt()
-  const [kw, setKw] = useState('')
+  const initialKeyword = initialKeywords?.join(', ') ?? ''
+  const [kw, setKw] = useState(initialKeyword)
+  const startedHotSearch = useRef(false)
+  const activeSearch = useRef<Set<() => void> | null>(null)
+  const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null)
   const [source, setSource] = useState('all')
   const [clouds, setClouds] = useState<string[]>([])
   const [include, setInclude] = useState('')
   const [exclude, setExclude] = useState('')
-  const [result, setResult] = useState<PansouResourceItem[] | null>(null)
+  const [groups, setGroups] = useState<SearchResultGroup[]>([])
   const [msg, setMsg] = useState('')
-  const [search, { isLoading }] = useSearchPansouMutation()
+  const [search] = useSearchPansouMutation()
+  const isLoading = progress !== null
+  const resultCount = groups.reduce((count, group) => count + group.items.length, 0)
 
   // 「已存在」校验：先选 123 挂载 + 分类，再对全部结果按目录名比对
   const storagesQ = useAdminStoragesQuery()
@@ -231,54 +378,91 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
   const [category, setCategory] = useState('')
   const [checking, setChecking] = useState(false)
   const [checkErr, setCheckErr] = useState('')
-  const [existsMap, setExistsMap] = useState<Record<string, boolean>>({})
+  const [existsMap, setExistsMap] = useState(() => new Map<string, boolean>())
   const [checkExists] = useCheckPan123ExistsMutation()
 
-  async function doSearch() {
-    const q = kw.trim()
-    if (!q) {
+  useEffect(() => () => {
+    const pending = activeSearch.current
+    activeSearch.current = null
+    pending?.forEach((abort) => abort())
+  }, [])
+
+  const doSearch = useCallback(async (keywords: string[]) => {
+    if (activeSearch.current) return
+    const queries = [...new Set(keywords.map((keyword) => keyword.trim()).filter(Boolean))]
+    if (!queries.length) {
       setMsg('请输入搜索关键词')
       return
     }
-    setMsg('')
-    setResult(null)
-    setExistsMap({})
-    setCheckErr('')
-    try {
-      const res = await search({
-        query: q,
-        source,
-        cloudTypes: clouds,
-        include: splitList(include),
-        exclude: splitList(exclude),
-      }).unwrap()
-      const list = res.data?.resources ?? []
-      setResult(list)
-      if (!list.length) setMsg('没有找到资源，可换个关键词或稍后重试')
-    } catch (e) {
-      setMsg(extractError(e))
+    if (queries.length > 20) {
+      setMsg('每次最多搜索 20 个关键词')
+      return
     }
-  }
+    const pending = new Set<() => void>()
+    activeSearch.current = pending
+    setMsg('')
+    setGroups([])
+    setExistsMap(new Map())
+    setCheckErr('')
+    setProgress({ completed: 0, total: queries.length })
+
+    const filters = { source, cloudTypes: clouds, include: splitList(include), exclude: splitList(exclude) }
+    const results: SearchResultGroup[] = queries.map((keyword) => ({ keyword, items: [] }))
+    let next = 0
+    let completed = 0
+    async function worker() {
+      while (activeSearch.current === pending && next < queries.length) {
+        const index = next++
+        const query = queries[index]
+        const request = search({ query, ...filters })
+        const abort = () => request.abort()
+        pending.add(abort)
+        try {
+          const res = await request.unwrap()
+          results[index].items = uniqueResourceLinks(res.data?.resources ?? [])
+        } catch (error) {
+          results[index].error = extractError(error)
+        } finally {
+          pending.delete(abort)
+          completed += 1
+          if (activeSearch.current === pending) setProgress({ completed, total: queries.length })
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(2, queries.length) }, () => worker()))
+    if (activeSearch.current !== pending) return
+
+    activeSearch.current = null
+    setProgress(null)
+    setGroups(results)
+  }, [search, source, clouds, include, exclude])
+
+  useEffect(() => {
+    if (!configured || !initialKeywords || initialKeyword !== kw || startedHotSearch.current) return
+    const timer = window.setTimeout(() => {
+      startedHotSearch.current = true
+      void doSearch(initialKeywords)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [configured, initialKeywords, initialKeyword, kw, doSearch])
+
+  const searchInput = () => doSearch(initialKeywords && kw === initialKeyword ? initialKeywords : splitList(kw))
 
   async function checkAll() {
     setCheckErr('')
-    setExistsMap({})
+    setExistsMap(new Map())
     if (!dstMount) {
       setCheckErr('请先选择 123 挂载')
       return
     }
-    if (!result?.length) return
+    if (!resultCount) return
     const dstDir = category ? `${dstMount}/${category}` : dstMount
-    const names = result.map((it) => sanitizeDirName(it.title || ''))
+    const names = [...new Set(groups.flatMap(({ items }) => items.map((it) => sanitizeDirName(it.title || ''))))]
     setChecking(true)
     try {
       const res = await checkExists({ dstMount, dstDir, names }).unwrap()
       const list = res.data?.results ?? []
-      const map: Record<string, boolean> = {}
-      result.forEach((it, i) => {
-        map[`${it.url}-${i}`] = !!list[i]?.exists
-      })
-      setExistsMap(map)
+      setExistsMap(new Map(names.map((name, i) => [name, !!list[i]?.exists])))
     } catch (e) {
       setCheckErr(extractError(e))
     } finally {
@@ -305,11 +489,11 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
         <div className="pansou-row">
           <input
             className="modal-input"
-            placeholder="输入关键词，如：庆余年"
+            placeholder="输入关键词，多个用逗号分隔"
             value={kw}
             onChange={(e) => setKw(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') void doSearch()
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && !isLoading) void searchInput()
             }}
           />
           <select
@@ -323,7 +507,7 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
               </option>
             ))}
           </select>
-          <button className="btn btn-primary" disabled={isLoading} onClick={() => void doSearch()}>
+          <button className="btn btn-primary" disabled={isLoading} onClick={() => void searchInput()}>
             {isLoading ? '搜索中…' : '搜索'}
           </button>
         </div>
@@ -346,17 +530,20 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
           />
         </div>
       </div>
+      {progress && progress.total > 1 && (
+        <div className="pansou-hint" role="status">已搜索 {progress.completed} / {progress.total} 个关键词</div>
+      )}
       {msg && <div className="pansou-msg">{msg}</div>}
-      {result && result.length > 0 && (
+      {groups.length > 0 && (
         <div className="pansou-list pansou-search-results" role="region" aria-label="PanSou 搜索结果" tabIndex={0}>
-          <div className="pansou-list-head">共 {result.length} 条结果</div>
-          <div className="pansou-check-bar">
+          <div className="pansou-list-head">共 {groups.length} 个关键词，{resultCount} 条链接</div>
+          {resultCount > 0 && <div className="pansou-check-bar">
             <select
               className="modal-input pansou-select"
               value={dstMount}
               onChange={(e) => {
                 setDstMount(e.target.value)
-                setExistsMap({})
+                setExistsMap(new Map())
               }}
             >
               <option value="">选择 123 挂载…</option>
@@ -375,7 +562,7 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
                     checked={category === c}
                     onChange={() => {
                       setCategory((cur) => (cur === c ? '' : c))
-                      setExistsMap({})
+                      setExistsMap(new Map())
                     }}
                   />
                   {c}
@@ -385,24 +572,49 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
             <button className="btn" disabled={checking || !dstMount} onClick={() => void checkAll()}>
               {checking ? '校验中…' : '一键校验全部'}
             </button>
-          </div>
-          {mounts.length === 0 && (
+          </div>}
+          {resultCount > 0 && mounts.length === 0 && (
             <div className="pansou-hint">未找到「123 开放平台」挂载，请先在「挂载管理」里添加 123 Open 存储。</div>
           )}
           {checkErr && <div className="pansou-msg">{checkErr}</div>}
-          {result.map((it, i) => (
-            <ResourceRow
-              key={`${it.url}-${i}`}
-              item={it}
-              cloudTypes={cloudTypes}
-              exists={existsMap[`${it.url}-${i}`]}
-              onCopy={() => void copyItem(it)}
-              onTransfer123={() => onTransfer123(it)}
-            />
+          {groups.map((group) => (
+            <SearchResultDetails key={group.keyword} group={group} initiallyOpen={groups.length === 1}>
+              {() => group.items.map((it) => (
+                <ResourceRow
+                  key={it.url}
+                  item={it}
+                  cloudTypes={cloudTypes}
+                  exists={existsMap.get(sanitizeDirName(it.title || ''))}
+                  onCopy={() => void copyItem(it)}
+                  onTransfer123={() => onTransfer123(it)}
+                />
+              ))}
+            </SearchResultDetails>
           ))}
         </div>
       )}
     </div>
+  )
+}
+
+function SearchResultDetails({ group, initiallyOpen, children }: {
+  group: SearchResultGroup
+  initiallyOpen: boolean
+  children: () => ReactNode
+}) {
+  const [open, setOpen] = useState(initiallyOpen)
+  return (
+    <details className="pansou-result-group" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        <span className="pansou-result-group-name">{group.keyword}</span>
+        <span className="pansou-result-group-count">{group.error ? '搜索失败' : `${group.items.length} 条链接`}</span>
+      </summary>
+      {open && (
+        group.error ? <div className="pansou-msg">{group.error}</div>
+          : group.items.length ? children()
+            : <div className="pansou-empty">没有找到资源</div>
+      )}
+    </details>
   )
 }
 

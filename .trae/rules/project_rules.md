@@ -60,5 +60,7 @@
 | Web 管理器 | `wdm.laybackzzz.com`（端口 3001，pm2 托管） |
 | OpenList 主站 | `openlist.laybackzzz.com`（端口 5244，systemd 托管） |
 | OpenList 直连入口 | 阿里云 `139.196.121.33:8080` → 5244 |
+| Emby 主站 | `emby.laybackzzz.com`（Vultr nginx :80 → 阿里云 `139.196.121.33:5177`；回源 Host 固定为 IP 以绕过阿里云 ICP 拦截） |
+| Emby 控制面板 | 生产 Web 管理器内「Emby」Tab（Vultr `45.32.56.92`，跨机访问阿里云 Emby + SSH） |
 | 主要 VPS | Vultr `45.32.56.92`（宝塔）；阿里云 `139.196.121.33` |
 | 环境变量 | `OPENLIST_URL`、`OPENLIST_TOKEN`、`PORT=3001` |

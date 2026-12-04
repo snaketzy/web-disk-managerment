@@ -5,6 +5,7 @@ import { navigate, select, setActive, setStorage, toggleHidden } from '../featur
 import {
   api,
   useAdminStoragesQuery,
+  useGetFeralBatchQuery,
   useGetStoragesQuery,
   useLazyGenerateDirectLinkQuery,
   useLazyGetFileQuery,
@@ -18,11 +19,14 @@ import {
   useRenameMutation,
   useReuseLocalMutation,
   useSftpMd5Mutation,
+  useStartFeralBatchMutation,
   useStartRcloneTransferMutation,
   useStartRemoteReuseMutation,
   useStartTransferMutation,
+  useUploadFeralBatchMutation,
 } from '../features/fs/api'
-import type { FsItem, Side } from '../types'
+import type { FeralBatchJob } from '../features/fs/api'
+import type { FsItem, RcloneJob, Side } from '../types'
 import { usePrompt } from '../ui/PromptDialog'
 import { joinPath, parentPath, relativeSegments, storageRootOf } from '../utils/path'
 import { md5File } from '../utils/md5'
@@ -40,6 +44,208 @@ function fmtSize(bytes: number): string {
     unit++
   }
   return `${value.toFixed(unit === 0 ? 0 : value < 10 ? 1 : 0)} ${SIZE_UNITS[unit]}`
+}
+
+function FeralBatchDialog({ job, error, targetMatches, pending, onUpload, onClose, onDiscard }: {
+  job?: FeralBatchJob
+  error: string | null
+  targetMatches: boolean
+  pending: boolean
+  onUpload: () => void
+  onClose: () => void
+  onDiscard: () => void
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  const [shown, setShown] = useState(50)
+  useEffect(() => {
+    const dialog = ref.current
+    dialog?.showModal()
+    return () => dialog?.close()
+  }, [])
+
+  const state = job?.state
+  const labels = { hashing: '正在 Feral 上递归计算 MD5', ready: 'MD5 计算结束', uploading: '正在批量秒传',
+    done: '批量秒传结束', error: '任务未完成' }
+  return (
+    <dialog ref={ref} className="modal rclone-dialog" aria-label="批量计算 MD5 与上传"
+      onCancel={(event) => { event.preventDefault(); onClose() }}
+    >
+      <div className="modal-title">批量计算 MD5 与上传</div>
+      <div className="modal-message" role="status">{state ? labels[state] : '正在读取任务…'}</div>
+      {job && (
+        <>
+          <div className="modal-hint">目标：{job.dstDir} · {job.names.length} 个选中目录</div>
+          <div className="modal-hint">已计算 {job.hashed} 个文件，已处理 {job.scanned} 个源文件</div>
+          {(state === 'uploading' || state === 'done') && (
+            <div className="modal-hint">秒传成功 {job.uploaded} 个 · 未命中 {job.missed} 个 · 已处理 {job.processed}/{job.hashed} 个 · 已建目录 {job.createdDirs} 个</div>
+          )}
+          {job.current && <div className="rclone-file-name" title={job.current}>当前：{job.current}</div>}
+          {(state === 'hashing' || state === 'uploading') && (
+            <progress aria-label={labels[state]} max={state === 'uploading' && job.hashed ? job.hashed : undefined}
+              value={state === 'uploading' && job.hashed ? job.processed : undefined} />
+          )}
+          {job.error && <div className="rclone-error" role="alert">{job.error}</div>}
+          {job.warning && <div className="modal-hint">{job.warning}</div>}
+          {job.issues.length > 0 && (
+            <details>
+              <summary>未完成明细（{job.issues.length} 项）</summary>
+              <ul className="rclone-file-list">
+                {job.issues.slice(0, shown).map((issue) => (
+                  <li key={`${issue.kind}:${issue.path}`} title={`${issue.path}：${issue.message}`}>
+                    {issue.path}：{issue.message}
+                  </li>
+                ))}
+              </ul>
+              {shown < job.issues.length && (
+                <button className="btn" onClick={() => setShown(shown + 50)}>显示更多</button>
+              )}
+            </details>
+          )}
+          {state === 'ready' && (
+            <div className="modal-hint">
+              {targetMatches
+                ? '仅使用 MD5 秒传，未命中的文件不会上传。已成功计算的文件及选中目录结构可写入目标。'
+                : '对侧目录已切换，请返回上述目标目录再上传。'}
+            </div>
+          )}
+        </>
+      )}
+      {error && <div className="rclone-error" role="alert">{error}</div>}
+      <div className="modal-actions">
+        <button className="btn" onClick={onClose}>{state === 'done' || state === 'error' ? '关闭' : '收起'}</button>
+        {(state === 'ready' || !job) && !pending && (
+          <button className="btn" onClick={onDiscard}>放弃本次</button>
+        )}
+        {state === 'ready' && (
+          <button className="btn btn-primary" disabled={!targetMatches || pending} onClick={onUpload}>批量上传到123云盘</button>
+        )}
+      </div>
+    </dialog>
+  )
+}
+
+function RcloneProgressDialog({ job, side, onClose }: { job: RcloneJob; side: Side; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const dialog = ref.current
+    dialog?.showModal()
+    return () => dialog?.close()
+  }, [])
+
+  const running = job.state === 'running'
+  const verb = job.mode === 'copy' ? '复制' : '移动'
+  const percent = (bytes: number, total: number) => Math.min(100, Math.floor(bytes / total * 100))
+  const size = (bytes: number) => fmtSize(bytes) || '0 B'
+  const rate = (bps: number | null | undefined) => bps == null ? '待采样' : `${size(bps)}/s`
+  const total = job.totalBytes
+  const overall = job.state === 'done' ? 100
+    : total && total > 0 ? Math.min(99, percent(job.processedBytes ?? 0, total))
+    : total === 0 && job.total > 0 ? Math.min(99, percent(job.done, job.total))
+    : undefined
+  const titleId = `rclone-progress-title-${side}`
+
+  return (
+    <dialog
+      ref={ref}
+      className="modal rclone-dialog"
+      aria-labelledby={titleId}
+      onCancel={(event) => { event.preventDefault(); onClose() }}
+    >
+      <div className="modal-title" id={titleId}>rclone {verb}进度</div>
+      <div className={job.state === 'error' ? 'rclone-error' : 'modal-message'} role="status">
+        {job.state === 'error' ? job.error || job.message : job.message}
+      </div>
+      <div className="rclone-progress-line">
+        <strong>总进度</strong>
+        <span>{overall === undefined ? (running ? '统计中' : '未完成') : `${overall}%`}</span>
+      </div>
+      <progress aria-label="总进度" max={100} value={overall ?? (running ? undefined : 0)} />
+      <div className="rclone-progress-line">
+        <span>已完成 {job.done} / {job.total} 项</span>
+        {total != null && <span>{size(job.processedBytes ?? 0)} / {size(total)}</span>}
+      </div>
+      {running && <div className="rclone-file-size">总速率：{rate(job.speedBps)}</div>}
+      <section className="rclone-file-progress" aria-label="单个文件进度">
+        <strong>单个文件进度</strong>
+        {job.currentItem && <div className="rclone-file-name" title={job.currentItem}>当前选中项：{job.currentItem}</div>}
+        {job.files?.length ? (
+          <ul className="rclone-file-list">
+            {job.files.map((file) => {
+              const value = file.totalBytes ? percent(file.bytes, file.totalBytes) : undefined
+              return (
+                <li key={file.name}>
+                  <div className="rclone-progress-line">
+                    <span className="rclone-file-name" title={file.name}>{file.name}</span>
+                    <span>{value === undefined ? '传输中' : `${value}%`}</span>
+                  </div>
+                  <progress aria-label={file.name} max={100} value={value ?? (running ? undefined : 0)} />
+                  <div className="rclone-progress-line rclone-file-size">
+                    <span>{size(file.bytes)}{file.totalBytes != null && ` / ${size(file.totalBytes)}`}</span>
+                    {running && <span>速率：{rate(file.speedBps)}</span>}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        ) : <div className="modal-hint">{running ? '等待文件开始传输…' : '当前没有正在传输的文件'}</div>}
+      </section>
+      <div className="modal-actions">
+        <button className="btn" onClick={onClose}>{running ? '后台继续' : '关闭'}</button>
+      </div>
+    </dialog>
+  )
+}
+
+type DeleteProgress = {
+  names: string[]
+  done: number
+  running: boolean
+  error?: string
+}
+
+function DeleteProgressDialog({ job, side, onClose }: { job: DeleteProgress; side: Side; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const dialog = ref.current
+    dialog?.showModal()
+    return () => dialog?.close()
+  }, [])
+
+  const titleId = `delete-progress-title-${side}`
+  const current = job.names[job.done]
+
+  return (
+    <dialog
+      ref={ref}
+      className="modal rclone-dialog"
+      aria-labelledby={titleId}
+      onCancel={(event) => { event.preventDefault(); onClose() }}
+    >
+      <div className="modal-title" id={titleId}>删除进度</div>
+      <div className={job.error ? 'rclone-error' : 'modal-message'} role="status">
+        {job.error || (job.running ? '正在删除，请等待后端确认…' : '删除完成')}
+      </div>
+      <div className="rclone-progress-line">
+        <strong>总进度</strong>
+        <span>已确认删除 {job.done} / {job.names.length} 项</span>
+      </div>
+      <progress aria-label="删除总进度" max={job.names.length} value={job.done} />
+      {current !== undefined && (
+        <section className="rclone-file-progress" aria-label="当前删除项">
+          <strong>{job.running ? '当前删除项' : '未确认删除的项目'}</strong>
+          <div className="rclone-file-name" title={current}>{current}</div>
+          {job.running && <progress aria-label="当前删除项处理中" />}
+          <div className="modal-hint">
+            {job.running ? '目录内部的删除进度不可用。' : '请刷新目录核对当前项，再决定是否重试。'}
+            {!job.running && job.done + 1 < job.names.length && ' 后续项目未发起删除。'}
+          </div>
+        </section>
+      )}
+      <div className="modal-actions">
+        <button className="btn" onClick={onClose}>{job.running ? '后台继续' : '关闭'}</button>
+      </div>
+    </dialog>
+  )
 }
 
 // 速率格式化：字节/秒 -> MB/s
@@ -140,58 +346,6 @@ function mutationErrorText(err: unknown): string {
   return String((e as { message?: unknown }).message ?? '未知错误')
 }
 
-type DeleteProgress = {
-  names: string[]
-  done: number
-  running: boolean
-  error?: string
-}
-
-function DeleteProgressDialog({ job, side, onClose }: { job: DeleteProgress; side: Side; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    const dialog = ref.current
-    dialog?.showModal()
-    return () => dialog?.close()
-  }, [])
-
-  const titleId = `delete-progress-title-${side}`
-  const current = job.names[job.done]
-
-  return (
-    <dialog
-      ref={ref}
-      className="modal delete-dialog"
-      aria-labelledby={titleId}
-      onCancel={(event) => { event.preventDefault(); onClose() }}
-    >
-      <div className="modal-title" id={titleId}>删除进度</div>
-      <div className={job.error ? 'delete-error' : 'modal-message'} role="status">
-        {job.error || (job.running ? '正在删除，请等待后端确认…' : '删除完成')}
-      </div>
-      <div className="delete-progress-line">
-        <strong>总进度</strong>
-        <span>已确认删除 {job.done} / {job.names.length} 项</span>
-      </div>
-      <progress aria-label="删除总进度" max={job.names.length} value={job.done} />
-      {current !== undefined && (
-        <section className="delete-current" aria-label="当前删除项">
-          <strong>{job.running ? '当前删除项' : '未确认删除的项目'}</strong>
-          <div className="delete-name" title={current}>{current}</div>
-          {job.running && <progress aria-label="当前删除项处理中" />}
-          <div className="modal-hint">
-            {job.running ? '目录内部的删除进度不可用。' : '请刷新目录核对当前项，再决定是否重试。'}
-            {!job.running && job.done + 1 < job.names.length && ' 后续项目未发起删除。'}
-          </div>
-        </section>
-      )}
-      <div className="modal-actions">
-        <button className="btn" onClick={onClose}>{job.running ? '后台继续' : '关闭'}</button>
-      </div>
-    </dialog>
-  )
-}
-
 export default function Panel({ side }: { side: Side }) {
   const dispatch = useAppDispatch()
   const panel = useAppSelector((s) => s.panels[side])
@@ -271,16 +425,30 @@ export default function Panel({ side }: { side: Side }) {
   const [error, setError] = useState<string | null>(null)
   const [reuseMsg, setReuseMsg] = useState<string | null>(null)
   const [transferMsg, setTransferMsg] = useState<string | null>(null)
-  const [rcloneMsg, setRcloneMsg] = useState<string | null>(null)
+  const [rcloneJob, setRcloneJob] = useState<RcloneJob | null>(null)
+  const [rcloneOpen, setRcloneOpen] = useState(false)
+  const rcloneRunning = useRef(false)
   const [deleteJob, setDeleteJob] = useState<DeleteProgress | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const deletePending = useRef(false)
   const [reuseMdOpen, setReuseMdOpen] = useState(false)
   const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean } | null>(null)
   const [md5Dialog, setMd5Dialog] = useState<{ name: string; md5: string; copied: boolean; size: number } | null>(null)
+  const [batchId, setBatchId] = useState('')
+  const [batchOpen, setBatchOpen] = useState(false)
+  const [batchPolling, setBatchPolling] = useState(false)
+  const [batchError, setBatchError] = useState<string | null>(null)
+  const [startFeralBatch, batchStart] = useStartFeralBatchMutation()
+  const [uploadFeralBatch, batchUpload] = useUploadFeralBatchMutation()
+  const batchQuery = useGetFeralBatchQuery(batchId, { skip: !batchId, pollingInterval: batchPolling ? 1500 : 0 })
+  const batchJob = batchQuery.currentData?.data
+  const batchAvailable = selfMount === '/feral' && selfDriver === 'SFTP' && otherDriver === '123 Open'
+  const batchTargetMatches = batchAvailable && batchJob?.dstDir === otherPanel.path
 
   const selectedSet = useMemo(() => new Set(panel.selected), [panel.selected])
   const selectedNames = panel.selected
+  const batchFoldersSelected = selectedNames.length > 0 && selectedNames.length <= 100 &&
+    selectedNames.every((name) => items.some((item) => item.name === name && item.is_dir))
   const root = storageRootOf(panel.storage)
   const crumbs = relativeSegments(panel.path, panel.storage)
   const canGoUp = panel.path !== root
@@ -290,6 +458,63 @@ export default function Panel({ side }: { side: Side }) {
       dispatch(setStorage({ side, storage: storages[0].name }))
     }
   }, [storages, panel.storage, side, dispatch])
+
+  useEffect(() => {
+    if (batchJob?.state === 'hashing' || batchJob?.state === 'uploading') {
+      setBatchPolling(true)
+    } else if (batchJob) {
+      setBatchPolling(false)
+      if (batchJob.state === 'done' && (batchJob.createdDirs || batchJob.warning)) {
+        dispatch(api.util.invalidateTags(['List']))
+      }
+    }
+  }, [batchJob, dispatch])
+
+  const batchMissing = batchQuery.error && 'status' in batchQuery.error && batchQuery.error.status === 404
+  useEffect(() => {
+    if (batchMissing) setBatchPolling(false)
+  }, [batchMissing])
+
+  const openFeralBatch = async () => {
+    if (batchId) {
+      setBatchOpen(true)
+      void batchQuery.refetch()
+      return
+    }
+    if (!batchAvailable || !batchFoldersSelected || batchStart.isLoading) return
+    setError(null)
+    setBatchError(null)
+    try {
+      const response = await startFeralBatch({
+        srcDir: panel.path, dstDir: otherPanel.path, dstMount: otherMount, names: [...selectedNames],
+      }).unwrap()
+      setBatchId(response.data.jobId)
+      setBatchPolling(true)
+      setBatchOpen(true)
+    } catch (e) {
+      setError(mutationErrorText(e))
+    }
+  }
+
+  const submitFeralBatch = async () => {
+    if (!batchId || !batchTargetMatches || batchJob?.state !== 'ready' || batchUpload.isLoading) return
+    setBatchError(null)
+    try {
+      await uploadFeralBatch(batchId).unwrap()
+      setBatchPolling(true)
+    } catch (e) {
+      setBatchError(mutationErrorText(e))
+    } finally {
+      void batchQuery.refetch()
+    }
+  }
+
+  const discardFeralBatch = () => {
+    setBatchOpen(false)
+    setBatchPolling(false)
+    setBatchError(null)
+    setBatchId('')
+  }
 
   const openItem = (item: FsItem) => {
     if (item.is_dir) {
@@ -491,8 +716,19 @@ export default function Panel({ side }: { side: Side }) {
 
   // feral(SFTP) → R2(S3)：走 rclone 在源服务器本机直传（数据不经 VPS）
   const runRcloneTransfer = async (mode: 'copy' | 'move') => {
+    if (rcloneRunning.current) {
+      setRcloneOpen(true)
+      return
+    }
+    rcloneRunning.current = true
     setError(null)
-    setRcloneMsg('rclone 传输：准备中…')
+    setRcloneJob({
+      state: 'running', mode, progress: 0, done: 0, total: selectedNames.length, message: '准备中…', error: '',
+    })
+    setRcloneOpen(true)
+    const showFailure = (message: string) => {
+      setRcloneJob((job) => job && { ...job, state: 'error', message, error: message })
+    }
     try {
       const start = await startRclone({
         mode,
@@ -507,35 +743,32 @@ export default function Panel({ side }: { side: Side }) {
           (start as { error?: { data?: { message?: string } } })?.error?.data?.message ||
           start.data?.message ||
           'rclone 传输启动失败'
-        setError(msg)
+        showFailure(msg)
         return
       }
       // 轮询后台任务直到结束（大文件可能持续较久）
+      let missed = 0
       for (;;) {
         await new Promise((r) => setTimeout(r, 1000))
         const q = await getRcloneJob(jobId)
-        if (q.error) {
-          setError('rclone 任务状态查询失败')
-          break
-        }
         const job = q.data?.data
-        if (!job) continue
-        if (job.state === 'running') {
-          setRcloneMsg(`rclone ${job.mode === 'move' ? '移动' : '复制'}中… ${job.message}`)
+        if (q.error || !job) {
+          if (++missed >= 3) {
+            showFailure('无法查询 rclone 任务状态，传输可能仍在后台运行')
+            break
+          }
           continue
         }
-        if (job.state === 'error') {
-          setError(job.error || 'rclone 传输失败')
-          break
-        }
-        dispatch(api.util.invalidateTags(['List']))
-        flashReuse(`rclone 完成：${job.message}`)
+        missed = 0
+        setRcloneJob(job)
+        if (job.state === 'running') continue
+        if (job.state === 'done') dispatch(api.util.invalidateTags(['List']))
         break
       }
     } catch (e) {
-      setError((e as Error).message || 'rclone 传输失败')
+      showFailure((e as Error).message || 'rclone 传输失败')
     } finally {
-      setRcloneMsg(null)
+      rcloneRunning.current = false
     }
   }
 
@@ -872,7 +1105,7 @@ export default function Panel({ side }: { side: Side }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!isActive || document.querySelector('.delete-dialog[open]')) return
+      if (!isActive || document.querySelector('dialog[open]')) return
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
       const a = actionsRef.current
@@ -985,6 +1218,14 @@ export default function Panel({ side }: { side: Side }) {
         >
           计算MD5
         </button>
+        {batchAvailable && (
+          <button className="ico" title="选择 1–100 个文件夹，在 Feral 上递归计算 MD5"
+            disabled={batchStart.isLoading || (!batchId && !batchFoldersSelected)}
+            onClick={() => void openFeralBatch()}
+          >
+            {batchStart.isLoading ? '启动中…' : '批量计算MD5'}
+          </button>
+        )}
         <button
           className="ico"
           title={reuseTitle || '把选中的远端文件秒传到对侧 123（优先用源盘 SHA1/MD5，缺失才下载算 MD5）'}
@@ -1117,7 +1358,35 @@ export default function Panel({ side }: { side: Side }) {
       {busy && <div className="panel-busy">处理中…</div>}
       {transferMsg && <div className="panel-busy">{transferMsg}</div>}
       {reuseMsg && <div className="panel-busy">{reuseMsg}</div>}
-      {rcloneMsg && <div className="panel-busy">{rcloneMsg}</div>}
+      {batchId && batchOpen && (
+        <FeralBatchDialog key={batchId} job={batchMissing ? undefined : batchJob}
+          error={batchError || (batchQuery.error ? mutationErrorText(batchQuery.error) : null)}
+          targetMatches={batchTargetMatches && !batchQuery.isError}
+          pending={batchUpload.isLoading || batchPolling && batchJob?.state === 'ready'}
+          onUpload={() => void submitFeralBatch()}
+          onClose={() => {
+            if (batchJob?.state === 'done' || batchJob?.state === 'error' || batchMissing) discardFeralBatch()
+            else setBatchOpen(false)
+          }}
+          onDiscard={discardFeralBatch}
+        />
+      )}
+      {batchId && !batchOpen && (
+        <button className="panel-busy rclone-reopen" onClick={() => void openFeralBatch()}>
+          批量 MD5：查看进度或结果
+        </button>
+      )}
+      {rcloneJob && rcloneOpen && (
+        <RcloneProgressDialog job={rcloneJob} side={side} onClose={() => {
+          setRcloneOpen(false)
+          if (rcloneJob.state !== 'running') setRcloneJob(null)
+        }} />
+      )}
+      {rcloneJob && !rcloneOpen && (
+        <button className="panel-busy rclone-reopen" onClick={() => setRcloneOpen(true)}>
+          rclone：{rcloneJob.state === 'running' ? '查看传输进度' : rcloneJob.state === 'done' ? '查看完成结果' : '查看失败详情'}
+        </button>
+      )}
       {deleteJob && deleteOpen && (
         <DeleteProgressDialog job={deleteJob} side={side} onClose={() => {
           setDeleteOpen(false)
@@ -1125,7 +1394,7 @@ export default function Panel({ side }: { side: Side }) {
         }} />
       )}
       {deleteJob && !deleteOpen && (
-        <button className="panel-busy delete-reopen" onClick={() => setDeleteOpen(true)}>
+        <button className="panel-busy rclone-reopen" onClick={() => setDeleteOpen(true)}>
           删除：{deleteJob.running ? '查看删除进度' : deleteJob.error ? '查看失败详情' : '查看完成结果'}
           （{deleteJob.done}/{deleteJob.names.length}）
         </button>

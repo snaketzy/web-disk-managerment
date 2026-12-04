@@ -102,6 +102,12 @@ export default function StrmManager() {
       .sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name, 'zh') : a.is_dir ? -1 : 1))
   }, [dstListQuery.data])
 
+  // 生成任务完成后级联刷新：先刷新右侧目标面板，再刷新左侧源面板
+  const listRefetchRef = useRef(listQuery.refetch)
+  listRefetchRef.current = listQuery.refetch
+  const dstListRefetchRef = useRef(dstListQuery.refetch)
+  dstListRefetchRef.current = dstListQuery.refetch
+
   const root = storageRootOf(srcStorage)
   const crumbs = relativeSegments(srcPath, srcStorage)
   const canGoUp = srcPath !== root
@@ -123,6 +129,11 @@ export default function StrmManager() {
           if (timerRef.current) window.clearInterval(timerRef.current)
           timerRef.current = null
           setNotice({ kind: j.state === 'error' ? 'err' : 'ok', text: j.message })
+          // 生成完成：先刷新右侧目标面板，其刷新后再刷新左侧源面板
+          void (async () => {
+            await dstListRefetchRef.current()
+            await listRefetchRef.current()
+          })()
         }
       } catch {
         /* 忽略单次轮询失败 */
@@ -254,7 +265,7 @@ export default function StrmManager() {
       <div className="strm-header">
         <h2 className="strm-title">123盘 strm 管理系统</h2>
         <span className="strm-hint">
-          选 123 源目录/单文件 → 递归扫描 → 生成 .strm → 上传到目标挂载（可多选）。strm 内放自建接口，隐藏真实直链。
+          选择 123 云盘源目录或文件，生成 .strm 后上传到目标挂载（可多选）。STRM 保存按文件 ID 签名的固定播放地址。
         </span>
       </div>
 
@@ -326,7 +337,11 @@ export default function StrmManager() {
                   />
                   <span className="strm-row-icon">{it.is_dir ? '📁' : '🎬'}</span>
                   {it.is_dir ? (
-                    <span className="strm-row-name strm-row-link" onClick={() => setSrcPath(p)}>
+                    <span
+                      className="strm-row-name strm-row-link"
+                      title={it.name}
+                      onClick={() => setSrcPath(p)}
+                    >
                       {it.name}
                     </span>
                   ) : (

@@ -1,6 +1,9 @@
 import { createApi, fetchBaseQuery } from '@reduxjs/toolkit/query/react'
 import type {
   DriverInfo,
+  EmbyInfo,
+  EmbyLibrary,
+  EmbySystemStatus,
   FsGetResponse,
   FsListResponse,
   FsTransferJob,
@@ -24,6 +27,24 @@ import type {
   TaskInfo,
   TaskKind,
 } from '../../types'
+
+export type PansouHotSource = 'pan168' | 'iqiyi' | 'tencent'
+
+export interface FeralBatchJob {
+  state: 'hashing' | 'ready' | 'uploading' | 'done' | 'error'
+  dstDir: string
+  names: string[]
+  current: string | null
+  error: string | null
+  warning: string | null
+  scanned: number
+  hashed: number
+  processed: number
+  uploaded: number
+  missed: number
+  createdDirs: number
+  issues: { path: string; kind: 'hash' | 'miss' | 'upload'; message: string }[]
+}
 
 interface StoragesResponse {
   code: number
@@ -127,10 +148,34 @@ interface StrmScanResponse {
   data?: StrmScanData
 }
 
+interface EmbyConfigResponse {
+  url: string
+  hasKey: boolean
+  hasSsh: boolean
+}
+
+interface EmbyInfoResponse {
+  code: number
+  message: string
+  data?: EmbyInfo
+}
+
+interface EmbyLibrariesResponse {
+  code: number
+  message: string
+  data?: EmbyLibrary[]
+}
+
+interface EmbySystemStatusResponse {
+  code: number
+  message: string
+  data?: EmbySystemStatus
+}
+
 export const api = createApi({
   reducerPath: 'api',
   baseQuery: fetchBaseQuery({ baseUrl: '/api' }),
-  tagTypes: ['List', 'Storages', 'Tasks', 'PansouSettings', 'PansouSubs', 'PansouResources'],
+  tagTypes: ['List', 'Storages', 'Tasks', 'PansouSettings', 'PansouSubs', 'PansouResources', 'Emby'],
   endpoints: (builder) => ({
     getConfig: builder.query<{ openlistUrl: string; hasToken: boolean }, void>({
       query: () => 'config',
@@ -259,6 +304,19 @@ export const api = createApi({
       query: (srcPath) => ({ url: 'sftp/md5', method: 'POST', body: { srcPath } }),
     }),
 
+    startFeralBatch: builder.mutation<
+      { code: number; message: string; data: { jobId: string } },
+      { srcDir: string; dstDir: string; dstMount: string; names: string[] }
+    >({
+      query: (body) => ({ url: 'feral-pan123/batch', method: 'POST', body }),
+    }),
+    getFeralBatch: builder.query<{ code: number; message: string; data: FeralBatchJob }, string>({
+      query: (id) => `feral-pan123/batch/${id}`,
+    }),
+    uploadFeralBatch: builder.mutation<SimpleResponse, string>({
+      query: (id) => ({ url: `feral-pan123/batch/${id}/upload`, method: 'POST' }),
+    }),
+
     // ---- feral(SFTP) → R2(S3)：在源服务器本机用 rclone 直传 ----
     // 源驱动为 SFTP、目标驱动为 S3 时由后端自动分流；返回 jobId 供轮询进度
     startRcloneTransfer: builder.mutation<
@@ -291,6 +349,12 @@ export const api = createApi({
     getPansouSettings: builder.query<PansouSettingsResponse, void>({
       query: () => 'pansou/settings',
       providesTags: ['PansouSettings'],
+    }),
+    getPansouHotCharts: builder.query<
+      { data: { source: string; charts: { name: string; titles: string[] }[] } },
+      PansouHotSource
+    >({
+      query: (source) => ({ url: 'pansou/hot', params: { source } }),
     }),
     savePansouSettings: builder.mutation<
       { code: number; message: string; data?: PansouSettings },
@@ -401,6 +465,45 @@ export const api = createApi({
     getStrmJob: builder.query<{ code: number; message: string; data?: StrmJob }, string>({
       query: (id) => `strm/job/${id}`,
     }),
+
+    // ---- Emby 控制面板 ----
+    embyConfig: builder.query<EmbyConfigResponse, void>({
+      query: () => 'emby/config',
+    }),
+    embyInfo: builder.query<EmbyInfoResponse, void>({
+      query: () => 'emby/info',
+    }),
+    embyLibraries: builder.query<EmbyLibrariesResponse, void>({
+      query: () => 'emby/libraries',
+      providesTags: ['Emby'],
+    }),
+    createEmbyLibrary: builder.mutation<OpResult, { name: string; collectionType: string; paths: string[] }>({
+      query: (body) => ({ url: 'emby/libraries', method: 'POST', body }),
+      invalidatesTags: ['Emby'],
+    }),
+    deleteEmbyLibrary: builder.mutation<OpResult, string>({
+      query: (name) => ({ url: 'emby/libraries', method: 'DELETE', params: { name } }),
+      invalidatesTags: ['Emby'],
+    }),
+    addEmbyLibraryPath: builder.mutation<OpResult, { name: string; path: string }>({
+      query: (body) => ({ url: 'emby/libraries/paths', method: 'POST', body }),
+      invalidatesTags: ['Emby'],
+    }),
+    removeEmbyLibraryPath: builder.mutation<OpResult, { name: string; path: string }>({
+      query: ({ name, path }) => ({ url: 'emby/libraries/paths', method: 'DELETE', params: { name, path } }),
+      invalidatesTags: ['Emby'],
+    }),
+    // 刷新媒体库：传 itemId 刷新单个库，不传刷新全部
+    refreshEmby: builder.mutation<OpResult, { itemId?: string; recursive?: boolean }>({
+      query: (body) => ({ url: 'emby/refresh', method: 'POST', body }),
+    }),
+    embySystemStatus: builder.query<EmbySystemStatusResponse, void>({
+      query: () => 'emby/system/status',
+    }),
+    restartEmbyService: builder.mutation<OpResult, string>({
+      query: (target) => ({ url: 'emby/system/restart', method: 'POST', body: { target } }),
+      invalidatesTags: ['Emby'],
+    }),
   }),
 })
 
@@ -432,12 +535,16 @@ export const {
   useLazyGetReuseJobQuery,
   useLazyGenerateDirectLinkQuery,
   useSftpMd5Mutation,
+  useStartFeralBatchMutation,
+  useGetFeralBatchQuery,
+  useUploadFeralBatchMutation,
   useStartRcloneTransferMutation,
   useLazyGetRcloneJobQuery,
   useTaskUndoneQuery,
   useCancelTaskMutation,
   useRetryTaskMutation,
   useGetPansouSettingsQuery,
+  useGetPansouHotChartsQuery,
   useSavePansouSettingsMutation,
   useConnectPansouMutation,
   useSearchPansouMutation,
@@ -456,4 +563,14 @@ export const {
   useScanStrmMutation,
   useGenerateStrmMutation,
   useLazyGetStrmJobQuery,
+  useEmbyConfigQuery,
+  useEmbyInfoQuery,
+  useEmbyLibrariesQuery,
+  useCreateEmbyLibraryMutation,
+  useDeleteEmbyLibraryMutation,
+  useAddEmbyLibraryPathMutation,
+  useRemoveEmbyLibraryPathMutation,
+  useRefreshEmbyMutation,
+  useEmbySystemStatusQuery,
+  useRestartEmbyServiceMutation,
 } = api

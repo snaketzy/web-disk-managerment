@@ -63,6 +63,13 @@ export interface RcloneJob {
   total: number
   message: string
   error: string
+  /** 已处理字节，包括由 rclone 确认为无须重传的文件。 */
+  processedBytes?: number
+  totalBytes?: number | null
+  currentItem?: string | null
+  /** 当前并行文件的合计速率，单位为字节/秒。 */
+  speedBps?: number | null
+  files?: { name: string; bytes: number; totalBytes: number | null; speedBps?: number | null }[]
 }
 
 /** 同挂载移动/复制的后端异步任务状态（避免长请求被中间层掐断） */
@@ -283,4 +290,60 @@ export interface StrmJob {
   created: number
   message: string
   errors: { name: string; message: string }[]
+}
+
+// ---- Emby 控制面板 ---------------------------------------------------------
+
+/** Emby 媒体库 */
+export interface EmbyLibrary {
+  name: string
+  itemId: string
+  collectionType: string
+  /** 该媒体库包含的目录路径 */
+  paths: string[]
+}
+
+/** Emby 服务器信息 */
+export interface EmbyInfo {
+  public: {
+    ServerName?: string
+    Version?: string
+    Id?: string
+    OperatingSystem?: string
+    [key: string]: unknown
+  }
+  detail: Record<string, unknown> | null
+}
+
+/** 系统层某个服务（rclone / systemd）的状态 */
+export interface EmbyServiceStatus {
+  name: string
+  active: string
+  sub: string
+  since: string
+}
+
+/** 系统层某个挂载点的状态 */
+export interface EmbyMountStatus {
+  target: string
+  source: string
+  mounted: boolean
+}
+
+/** Emby 容器状态 */
+export interface EmbyContainerStatus {
+  name: string
+  status: string
+  startedAt: string
+}
+
+/** Emby 系统层整体状态 */
+export interface EmbySystemStatus {
+  services: EmbyServiceStatus[]
+  containers: EmbyContainerStatus[]
+  /** 主容器（运行中优先），兼容旧字段 */
+  container: EmbyContainerStatus | null
+  mounts: EmbyMountStatus[]
+  sshExit?: number
+  stderr?: string
 }

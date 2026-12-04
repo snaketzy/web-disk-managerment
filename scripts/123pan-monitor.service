@@ -1,5 +1,5 @@
 [Unit]
-Description=Check the public 123 Pan catalog for a large storage plan (any PB size, or 100 TB and above)
+Description=Check the public 123 Pan catalog and email when any product changes
 Wants=network-online.target
 After=network-online.target
 

@@ -7,7 +7,13 @@ import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { Duplex } from 'node:stream'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { getPan168HotCharts, searchPan168 } from './pan168.mjs'
+import { getIqiyiHotCharts, getTencentHotCharts } from './hot-charts.mjs'
+import { scanFeralBatch, uploadFeralBatch, validBatchName } from './feral-pan123-batch.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -32,9 +38,11 @@ const OPENLIST_ORIGIN = (process.env.OPENLIST_ORIGIN || '').replace(/\/+$/, '')
 const OPENLIST_HOST = (process.env.OPENLIST_HOST || '').trim()
 const TOKEN = (process.env.OPENLIST_TOKEN || '').trim()
 
-// strm 管理：strm 内放自建接口地址（接口间接层）；对外基址与签名密钥可配置
-const STRM_PUBLIC_BASE = (process.env.STRM_PUBLIC_BASE || 'https://wdm.laybackzzz.com').replace(/\/+$/, '')
+// 仅用于校验旧 STRM 的解析请求。
 const STRM_SIGN_SECRET = (process.env.STRM_SIGN_SECRET || TOKEN || 'wdm-strm').trim()
+const STRM_FILE_ID_SECRET = (process.env.STRM_SIGN_SECRET || '').trim() || TOKEN
+const STRM_FILE_ID_ORIGIN = (process.env.STRM_FILE_ID_ORIGIN || 'https://wdm.laybackzzz.com').trim()
+const STRM_FILE_ID_PATTERN = /^[1-9][0-9]{0,18}$/
 
 // 123 直链 URL 鉴权：账号在「直链 -> 基础功能配置 -> URL鉴权」里设置的鉴权密钥。
 // 开启鉴权后，开放平台 API 返回的直链不带 auth_key，需调用方自行签名追加，否则 CDN 返回
@@ -43,6 +51,39 @@ const STRM_SIGN_SECRET = (process.env.STRM_SIGN_SECRET || TOKEN || 'wdm-strm').t
 const PAN123_AUTH_KEY = (process.env.PAN123_AUTH_KEY || '').trim()
 // 签名有效期（秒）：需覆盖单次播放（含暂停后 seek 复用同一 URL），默认 6 小时
 const PAN123_AUTH_TTL = Number(process.env.PAN123_AUTH_TTL || 21600)
+
+// 123 直链 / 令牌内存缓存：Emby 对 strm 走「代理转发」，播放器每发一个 Range 请求都会命中
+// /api/stream/resolve，而 resolve 每次现取直链要 5 次 123 API 往返（token + 逐级列目录 +
+// direct-link），起播/拖动时每次叠加 1~3s。直链的 auth_key 由本服务生成、TTL 为
+// PAN123_AUTH_TTL，因此在 TTL 内复用是安全的。缓存时长取「缺省 30 分钟」与「auth_key 有效期
+// 减 5 分钟余量」的较小值，避免缓存到已过签名的 URL。
+const PAN123_CACHE_TTL = Math.min(
+  Number(process.env.PAN123_LINK_CACHE_TTL || 1800),
+  Math.max(0, PAN123_AUTH_TTL - 300),
+)
+const pan123TokenCache = new Map() // clientId -> { token, expiresAt }
+const pan123LinkCache = new Map() // filePath -> { url, expiresAt }
+
+function cacheGet(cache, key) {
+  const hit = cache.get(key)
+  if (!hit) return null
+  if (hit.expiresAt <= Date.now()) {
+    cache.delete(key)
+    return null
+  }
+  return hit
+}
+
+function cacheSet(cache, key, value) {
+  if (cache.size >= 2000) {
+    // 简单淘汰：按插入顺序清理最旧的一批，防止长期运行内存无限增长
+    for (const k of cache.keys()) {
+      cache.delete(k)
+      if (cache.size < 1500) break
+    }
+  }
+  cache.set(key, value)
+}
 
 const app = express()
 app.use(express.json({ limit: '16mb' }))
@@ -66,7 +107,7 @@ async function parseJson(res) {
 // OpenList 请求入口：默认走 OPENLIST_URL；配置了 OPENLIST_ORIGIN 时改走源站直连，
 // 用原生 http/https 发送以便覆盖 Host 头（Node 的全局 fetch 不允许改写 Host）。
 // 返回与 fetch Response 兼容的最小对象：{ status, statusText, text() }。
-function olFetch(pathname, init = {}) {
+function olFetch(pathname, { freshConnection = false, ...init } = {}) {
   if (!OPENLIST_ORIGIN) return fetch(OPENLIST_URL + pathname, init)
   const target = new URL(OPENLIST_ORIGIN + pathname)
   const mod = target.protocol === 'https:' ? https : http
@@ -85,10 +126,13 @@ function olFetch(pathname, init = {}) {
         path: target.pathname + target.search,
         method: init.method || 'GET',
         headers,
+        signal: init.signal,
+        agent: freshConnection ? false : undefined,
       },
       (res) => {
         const chunks = []
         res.on('data', (c) => chunks.push(c))
+        res.on('error', reject)
         res.on('end', () => {
           const buf = Buffer.concat(chunks)
           resolve({
@@ -449,18 +493,39 @@ app.post('/api/task/:kind/:action', async (req, res) => {
 const PAN123_BASE = 'https://open-api.123pan.com'
 const PAN123_HEADERS = () => ({ 'Content-Type': 'application/json', Platform: 'open_platform' })
 
-async function pan123Token(clientId, clientSecret) {
-  const res = await fetch(`${PAN123_BASE}/api/v1/access_token`, {
+async function pan123Read(pathname, init, errorMessage) {
+  const res = await fetch(PAN123_BASE + pathname, init)
+  const json = await parseJson(res)
+  if (res.status >= 400 || json.code !== 0) {
+    const error = new Error(json.message || errorMessage)
+    error.rateLimited = res.status === 429 || Number(json.code) === 429
+    error.retryAfter = res.headers.get('retry-after')
+    throw error
+  }
+  return json.data
+}
+
+async function pan123Token(clientId, clientSecret, read = pan123Read) {
+  const cached = cacheGet(pan123TokenCache, clientId)
+  if (cached) return cached.token
+  const data = await read('/api/v1/access_token', {
     method: 'POST',
     headers: PAN123_HEADERS(),
     body: JSON.stringify({ clientID: clientId, clientSecret: clientSecret }),
-  })
-  const json = await parseJson(res)
-  if (json.code !== 0 || !json.data?.accessToken) throw new Error(json.message || '获取 123 访问令牌失败')
-  return json.data.accessToken
+  }, '获取 123 访问令牌失败')
+  if (!data?.accessToken) throw new Error('获取 123 访问令牌失败')
+  const token = data.accessToken
+  // 令牌有效期：优先用接口返回的 expiredAt（秒级时间戳）并留 10 分钟余量，否则退回缓存默认 TTL
+  const expiredAt = Number(data.expiredAt)
+  const ttlMs =
+    Number.isFinite(expiredAt) && expiredAt > 0
+      ? Math.max(60000, expiredAt * 1000 - Date.now() - 600000)
+      : PAN123_CACHE_TTL * 1000
+  cacheSet(pan123TokenCache, clientId, { token, expiresAt: Date.now() + ttlMs })
+  return token
 }
 
-async function pan123List(token, parentId) {
+async function pan123List(token, parentId, read = pan123Read) {
   const query = new URLSearchParams({
     parentFileId: String(parentId),
     limit: '100',
@@ -468,12 +533,10 @@ async function pan123List(token, parentId) {
     orderBy: 'filename',
     orderDirection: 'asc',
   })
-  const res = await fetch(`${PAN123_BASE}/api/v1/file/list?${query}`, {
+  const data = await read(`/api/v1/file/list?${query}`, {
     headers: { Platform: 'open_platform', Authorization: `Bearer ${token}` },
-  })
-  const json = await parseJson(res)
-  if (json.code !== 0) throw new Error(json.message || '列出 123 目录失败')
-  return json.data?.fileList || []
+  }, '列出 123 目录失败')
+  return data?.fileList || []
 }
 
 // 把挂载下的相对路径逐级解析成 123 的目录 fileID（根为 0）
@@ -489,10 +552,10 @@ async function pan123Mkdir(token, parentId, name) {
   return out.data?.dirID ?? out.data?.dirId ?? out.data?.fileId
 }
 
-async function pan123ResolveParent(token, segments, { create = false } = {}) {
+async function pan123ResolveParent(token, segments, { create = false, listDir = pan123List } = {}) {
   let pid = 0
   for (const seg of segments) {
-    let list = await pan123List(token, pid)
+    let list = await listDir(token, pid)
     let hit = list.find((i) => i.filename === seg && i.type === 1)
     if (!hit && create) {
       try {
@@ -500,7 +563,7 @@ async function pan123ResolveParent(token, segments, { create = false } = {}) {
       } catch {
         /* 可能已存在（并发/同名），下面重新列一次确认 */
       }
-      list = await pan123List(token, pid)
+      list = await listDir(token, pid)
       hit = list.find((i) => i.filename === seg && i.type === 1)
     }
     if (!hit) throw new Error(`123 上找不到目录：${seg}`)
@@ -510,9 +573,9 @@ async function pan123ResolveParent(token, segments, { create = false } = {}) {
 }
 
 // 解析一次目标挂载 + 123 令牌 + 父目录 fileID，供批量秒传复用（避免每个文件重复请求）
-async function prepareReuseContext({ dstMount, dstDir, createMissing = false }) {
-  const { json } = await olGetJson('/api/admin/storage/list')
-  const rec = (json.data?.content || []).find((s) => s.mount_path === dstMount)
+async function prepareReuseContext({ dstMount, dstDir, createMissing = false, listDir, read, storages }) {
+  storages ??= (await olGetJson('/api/admin/storage/list')).json.data?.content || []
+  const rec = storages.find((s) => s.mount_path === dstMount)
   if (!rec) throw new Error(`目标挂载不存在：${dstMount}`)
   if (rec.driver !== '123 Open') throw new Error(`目标挂载不是「123 开放平台」驱动（当前：${rec.driver}）`)
   let addition = {}
@@ -524,10 +587,10 @@ async function prepareReuseContext({ dstMount, dstDir, createMissing = false }) 
   const { ClientID, ClientSecret } = addition
   if (!ClientID || !ClientSecret) throw new Error('目标 123 挂载缺少 ClientID / ClientSecret')
 
-  const token = await pan123Token(ClientID, ClientSecret)
+  const token = await pan123Token(ClientID, ClientSecret, read)
   const mountSegs = dstMount.split('/').filter(Boolean)
   const allSegs = String(dstDir || '/').split('/').filter(Boolean)
-  const parentId = await pan123ResolveParent(token, allSegs.slice(mountSegs.length), { create: createMissing })
+  const parentId = await pan123ResolveParent(token, allSegs.slice(mountSegs.length), { create: createMissing, listDir })
   return { token, parentId }
 }
 
@@ -535,6 +598,7 @@ async function prepareReuseContext({ dstMount, dstDir, createMissing = false }) 
 async function reuseWithContext(ctx, { filename, size, md5 }) {
   const res = await fetch(`${PAN123_BASE}/upload/v1/file/create`, {
     method: 'POST',
+    signal: ctx.signal,
     headers: { ...PAN123_HEADERS(), Authorization: `Bearer ${ctx.token}` },
     body: JSON.stringify({ parentFileId: ctx.parentId, filename, etag: md5, size: Number(size) }),
   })
@@ -744,8 +808,17 @@ app.get('/api/reuse/remote/:id', (req, res) => {
 // 前提：账号已开通直链空间（VIP），且该文件夹已在 123 官网启用直链空间。
 
 // 找到路径所属的 123 挂载，并取出其客户端密钥（取匹配到的最长挂载路径）
-async function pan123CredsForPath(filePath) {
-  const { json } = await olGetJson('/api/admin/storage/list')
+async function pan123CredsForPath(filePath, loadStorages = () => olGetJson('/api/admin/storage/list')) {
+  // 环境变量优先：用于本机 OpenList 没有「123 Open」挂载的部署（如阿里云的 resolve 节点），
+  // 直接由 PAN123_CLIENT_ID / PAN123_CLIENT_SECRET 提供凭据、PAN123_MOUNT 提供挂载前缀，
+  // 从而让 resolve 不依赖 OpenList 存储列表。
+  const envId = (process.env.PAN123_CLIENT_ID || '').trim()
+  const envSecret = (process.env.PAN123_CLIENT_SECRET || '').trim()
+  if (envId && envSecret) {
+    const mount = (process.env.PAN123_MOUNT || '/123pan').replace(/\/+$/, '') || '/'
+    return { mount, ClientID: envId, ClientSecret: envSecret }
+  }
+  const { json } = await loadStorages()
   const records = (json.data?.content || []).filter(
     (s) => s.driver === '123 Open' && typeof s.mount_path === 'string' && s.mount_path.startsWith('/'),
   )
@@ -770,11 +843,11 @@ async function pan123CredsForPath(filePath) {
 }
 
 // 逐级解析出文件在其父目录下的 fileID
-async function pan123FileId(token, segments) {
+async function pan123FileId(token, segments, listDir = pan123List) {
   if (!segments.length) throw new Error('请选择文件')
   const name = segments[segments.length - 1]
-  const parentId = await pan123ResolveParent(token, segments.slice(0, -1))
-  const list = await pan123List(token, parentId)
+  const parentId = await pan123ResolveParent(token, segments.slice(0, -1), { listDir })
+  const list = await listDir(token, parentId)
   const hit = list.find((i) => i.filename === name)
   if (!hit) throw new Error(`123 上找不到文件：${name}`)
   if (hit.type === 1) throw new Error('目录不支持生成直链')
@@ -802,24 +875,35 @@ function pan123SignDirectLink(rawUrl) {
   return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}auth_key=${authKey}`
 }
 
-async function pan123DirectLink(filePath) {
-  const { mount, ClientID, ClientSecret } = await pan123CredsForPath(filePath)
+async function pan123LinkEntry(filePath, batch) {
+  const cached = cacheGet(pan123LinkCache, filePath)
+  if (cached) return cached
+  const { mount, ClientID, ClientSecret } = await pan123CredsForPath(filePath, batch?.loadStorages)
   const mountSegs = mount.split('/').filter(Boolean)
   const allSegs = String(filePath).split('/').filter(Boolean)
-  const token = await pan123Token(ClientID, ClientSecret)
-  const fileId = await pan123FileId(token, allSegs.slice(mountSegs.length))
-  const res = await fetch(`${PAN123_BASE}/api/v1/direct-link/url?fileID=${fileId}`, {
+  const token = await (batch ? batch.token(ClientID, ClientSecret) : pan123Token(ClientID, ClientSecret))
+  const fileId = await pan123FileId(token, allSegs.slice(mountSegs.length), batch?.listDir)
+  const entry = await pan123LinkById(token, fileId, batch?.read)
+  cacheSet(pan123LinkCache, filePath, entry)
+  return entry
+}
+
+async function pan123LinkById(token, fileId, read = pan123Read) {
+  const query = new URLSearchParams({ fileID: String(fileId) })
+  const data = await read(`/api/v1/direct-link/url?${query}`, {
     headers: {
       'Content-Type': 'application/json',
       Platform: 'open_platform',
       Authorization: `Bearer ${token}`,
     },
-  })
-  const out = await parseJson(res)
-  if (out.code !== 0) throw new Error(out.message || '获取 123 直链失败')
-  const url = out.data?.url
+  }, '获取 123 直链失败')
+  const url = data?.url
   if (typeof url !== 'string' || !url) throw new Error('123 未返回有效直链')
-  return pan123SignDirectLink(url)
+  return { rawUrl: url, url: pan123SignDirectLink(url), expiresAt: Date.now() + PAN123_CACHE_TTL * 1000 }
+}
+
+async function pan123DirectLink(filePath) {
+  return (await pan123LinkEntry(filePath)).url
 }
 
 app.get('/api/pan123/direct-link', async (req, res) => {
@@ -1047,13 +1131,64 @@ app.post('/api/pan123/exists', async (req, res) => {
 
 // ---- 123 盘 strm 管理系统 ---------------------------------------------------
 // 目标：选 123 源目录/单文件 → 递归扫描 → 生成 .strm → 上传到多个目标挂载。
-// strm 内容放自建接口 /api/stream/resolve（接口间接层，形态 B：反向代理流，
-// 隐藏真实 123 直链，代价是耗本服务流量）。接口须返回媒体流，不能返回 JSON。
+// 生成固定的 fileID 播放入口，不在批量生成时请求直链。
 
 const STRM_VIDEO_EXTS = new Set([
   '.mkv', '.mp4', '.ts', '.avi', '.mov', '.wmv', '.flv', '.m4v',
   '.webm', '.mpg', '.mpeg', '.rmvb', '.rm', '.iso',
 ])
+
+const STRM_PAN123_REQUEST_GAP_MS = 450
+const STRM_PAN123_MAX_RETRY_WAIT_MS = 30_000
+let strmPan123Queue = Promise.resolve()
+let strmPan123NextRequest = 0
+let strmPan123CooldownError
+
+// All STRM jobs share the same request pace and cooldown, not just their own workers.
+function strmPan123Read(pathname, init, errorMessage) {
+  const result = strmPan123Queue.then(async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      const wait = strmPan123NextRequest - Date.now()
+      if (wait > STRM_PAN123_MAX_RETRY_WAIT_MS) throw strmPan123CooldownError
+      if (wait > 0) await delay(wait)
+      strmPan123NextRequest = Date.now() + STRM_PAN123_REQUEST_GAP_MS
+      try {
+        return await pan123Read(pathname, { ...init, signal: AbortSignal.timeout(15_000) }, errorMessage)
+      } catch (e) {
+        if (!e.rateLimited) throw e
+        const retryAfterMs = /^\d+$/.test(e.retryAfter)
+          ? Number(e.retryAfter) * 1000
+          : Date.parse(e.retryAfter) - Date.now()
+        const backoff = Math.max(1000 * 2 ** attempt, retryAfterMs || 0)
+        strmPan123NextRequest = Date.now() + backoff
+        strmPan123CooldownError = e
+        if (attempt >= 3 || backoff > STRM_PAN123_MAX_RETRY_WAIT_MS) throw e
+      }
+    }
+  })
+  strmPan123Queue = result.catch(() => {})
+  return result
+}
+
+function createStrmPan123Batch() {
+  let storages
+  const tokens = new Map()
+  const dirsByToken = new Map()
+  return {
+    read: strmPan123Read,
+    loadStorages: () => (storages ??= olGetJson('/api/admin/storage/list')),
+    token(clientId, secret) {
+      if (!tokens.has(clientId)) tokens.set(clientId, pan123Token(clientId, secret, strmPan123Read))
+      return tokens.get(clientId)
+    },
+    listDir(token, parentId) {
+      if (!dirsByToken.has(token)) dirsByToken.set(token, new Map())
+      const dirs = dirsByToken.get(token)
+      if (!dirs.has(parentId)) dirs.set(parentId, pan123List(token, parentId, strmPan123Read))
+      return dirs.get(parentId)
+    },
+  }
+}
 
 function isVideoName(name) {
   const i = String(name).lastIndexOf('.')
@@ -1066,8 +1201,25 @@ function strmSign(filePath) {
   return crypto.createHmac('sha256', STRM_SIGN_SECRET).update(String(filePath)).digest('hex').slice(0, 16)
 }
 
-function strmUrl(filePath) {
-  return `${STRM_PUBLIC_BASE}/api/stream/resolve?path=${encodeURIComponent(filePath)}&sign=${strmSign(filePath)}`
+async function strmContentUrl(filePath, batch) {
+  if (!STRM_FILE_ID_SECRET || STRM_FILE_ID_SECRET === 'wdm-strm') throw new Error('播放签名未配置')
+  const origin = URL.canParse(STRM_FILE_ID_ORIGIN) ? new URL(STRM_FILE_ID_ORIGIN) : null
+  if (!origin || origin.protocol !== 'https:' || origin.href !== origin.origin + '/') {
+    throw new Error('STRM_FILE_ID_ORIGIN 必须是 HTTPS 站点地址')
+  }
+  const { mount, ClientID, ClientSecret } = await pan123CredsForPath('/123pan', batch.loadStorages)
+  const prefix = mount.replace(/\/+$/, '') + '/'
+  if (!filePath.startsWith(prefix)) throw new Error(`固定播放入口只支持 ${mount} 挂载`)
+  const token = await batch.token(ClientID, ClientSecret)
+  const id = await pan123FileId(token, filePath.slice(prefix.length).split('/'), batch.listDir)
+  if (typeof id === 'number' && !Number.isSafeInteger(id)) throw new Error('123 返回的 fileID 超出安全整数范围')
+  const fileId = String(id)
+  if (!STRM_FILE_ID_PATTERN.test(fileId)) throw new Error('123 返回的 fileID 无效')
+  return `${origin.origin}/api/stream/pan123/${fileId}?sign=${strmFileIdSignature(fileId).toString('hex')}`
+}
+
+function strmFileIdSignature(fileId) {
+  return crypto.createHmac('sha256', STRM_FILE_ID_SECRET).update(`pan123:file:${fileId}`).digest()
 }
 
 // 递归列目录（经 OpenList），返回所有文件（含路径），目录入栈继续遍历
@@ -1147,23 +1299,38 @@ async function runStrmJob(job, { sources, dstDirs }) {
       return
     }
 
-    // 3. 逐项生成并上传（并发限 8）
+    // 3. 共享源目录查询；目标写入维持独立的工作池。
     job.phase = 'generate'
+    const sourceUrls = new Map()
+    const batch = createStrmPan123Batch()
     await runPool(targets, 8, async (t) => {
+      let stage = '查找 123 文件 ID'
       try {
-        const body = Buffer.from(strmUrl(t.src) + '\n', 'utf-8')
+        if (!sourceUrls.has(t.src)) sourceUrls.set(t.src, strmContentUrl(t.src, batch))
+        const body = Buffer.from(await sourceUrls.get(t.src) + '\n', 'utf-8')
+        stage = '写入目标'
         const { status, json } = await olPut(t.dst, body)
         if (status >= 400 || (json && json.code && json.code !== 200)) {
           throw new Error((json && json.message) || `写入失败（HTTP ${status}）`)
         }
         job.created += 1
       } catch (e) {
-        if (job.errors.length < 500) job.errors.push({ name: t.dst, message: String(e?.message || e) })
+        if (job.errors.length < 500) job.errors.push({ name: t.dst, message: `${stage}：${e?.message || e}` })
       } finally {
         job.done += 1
         job.message = `已处理 ${job.done}/${job.total}`
       }
     })
+
+    // 写入完成后主动刷新各目标目录的 OpenList 缓存，
+    // 否则前端刷新拿到的仍是旧列表，看不到新生成的 strm
+    for (const dst of dstDirs) {
+      try {
+        await olJson('/api/fs/list', { path: dst || '/', page: 1, per_page: 0, refresh: true })
+      } catch {
+        /* 忽略刷新失败 */
+      }
+    }
 
     job.state = 'done'
     job.phase = 'done'
@@ -1214,8 +1381,7 @@ app.get('/api/strm/job/:id', (req, res) => {
 })
 
 // 接口间接层（形态 A）：取最新 123 直链后 302 跳转，由客户端直连 123。
-// 本服务只回跳转、不转发媒体流，因此不承担播放流量；strm 只认本接口地址，
-// 123 鉴权/签名变化时无需重刷 strm。
+// 仅兼容旧 strm；本服务只回跳转、不转发媒体流。
 // 硬约束：必须返回 302 或媒体流（Emby 客户端只认能直接播的响应，不能返回 JSON）。
 app.get('/api/stream/resolve', async (req, res) => {
   const filePath = String(req.query.path || '')
@@ -1230,15 +1396,41 @@ app.get('/api/stream/resolve', async (req, res) => {
   }
 })
 
+app.get('/api/stream/pan123/:fileId', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store')
+  const { fileId } = req.params
+  const sign = req.query.sign
+  if (!STRM_FILE_ID_SECRET || STRM_FILE_ID_SECRET === 'wdm-strm') return fail(res, new Error('播放签名未配置'), 503)
+  if (!STRM_FILE_ID_PATTERN.test(fileId)) return fail(res, new Error('fileID 无效'), 400)
+  const expected = strmFileIdSignature(fileId)
+  if (typeof sign !== 'string' || !/^[0-9a-f]{64}$/.test(sign) ||
+      !crypto.timingSafeEqual(Buffer.from(sign, 'hex'), expected)) {
+    return fail(res, new Error('签名无效'), 403)
+  }
+  try {
+    const { ClientID, ClientSecret } = await pan123CredsForPath('/123pan')
+    const token = await pan123Token(ClientID, ClientSecret)
+    const { url } = await pan123LinkById(token, fileId)
+    const target = new URL(url)
+    if (target.protocol !== 'https:' || !target.hostname.endsWith('.cdn.123clouddisk.com') ||
+        target.username || target.password || target.port || /[\r\n]/.test(url)) {
+      throw new Error('123 返回了不受支持的播放地址')
+    }
+    res.status(302).set('Location', target.href).end()
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
 // ---- SFTP 挂载：SSH 到源服务器跑 md5sum ------------------------------------
 // 场景：feralhosting 等远端服务器的文件通过 OpenList 的 SFTP 驱动挂载。
 // 计算 MD5 时不必把整个文件经 OpenList 下载回来（几十 GB 会极慢），
 // 直接用挂载里保存的凭据 SSH 登录源服务器执行 `md5sum`，秒出结果。
 
 // 找到路径所属的 SFTP 挂载，并解析出连接参数（取匹配到的最长挂载路径）
-async function sftpCredsForPath(filePath) {
-  const { json } = await olGetJson('/api/admin/storage/list')
-  const records = (json.data?.content || []).filter(
+async function sftpCredsForPath(filePath, storages) {
+  storages ??= (await olGetJson('/api/admin/storage/list')).json.data?.content || []
+  const records = storages.filter(
     (s) => s.driver === 'SFTP' && typeof s.mount_path === 'string' && s.mount_path.startsWith('/'),
   )
   const norm = (p) => String(p).replace(/\/+$/, '') || '/'
@@ -1371,9 +1563,9 @@ const RCLONE_REMOTE = 'wdm_r2'
 const normMount = (p) => String(p).replace(/\/+$/, '') || '/'
 
 // 读取目标挂载（driver=S3）的 S3 参数
-async function s3CredsForMount(mountPath) {
-  const { json } = await olGetJson('/api/admin/storage/list')
-  const rec = (json.data?.content || []).find(
+async function s3CredsForMount(mountPath, storages) {
+  storages ??= (await olGetJson('/api/admin/storage/list')).json.data?.content || []
+  const rec = storages.find(
     (s) => s.driver === 'S3' && normMount(s.mount_path) === normMount(mountPath),
   )
   if (!rec) throw new Error(`目标挂载「${mountPath}」不是 S3 驱动`)
@@ -1398,18 +1590,30 @@ async function s3CredsForMount(mountPath) {
   }
 }
 
-// feral 对短时间内的多次 SSH 建连会限流：sshd 可能在发送 banner 前直接断开 TCP，
-// ssh2 会报 "Connection lost before handshake"。这类“握手前掉线”属瞬时限流，重试即可恢复。
 const isSshHandshakeDrop = (e) =>
-  /Connection lost before handshake|ECONNRESET|Timed out while waiting for handshake/i.test(
+  ['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(e?.code) ||
+  /Connection lost before handshake|socket hang up|Timed out while waiting for handshake/i.test(
     String(e?.message || e),
   )
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function openSshJump({ host, port, jump }) {
+  const child = spawn('/usr/bin/ssh', [
+    '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
+    '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=2', '-W', `${host}:${port}`, '--', jump,
+  ], { stdio: ['pipe', 'pipe', 'ignore'] })
+  const sock = Duplex.from({ readable: child.stdout, writable: child.stdin })
+  child.on('error', (error) => sock.destroy(error))
+  sock.once('close', () => child.kill())
+  return sock
+}
 
 // 单次建连（不重试）：握手成功即 resolve 出可 exec 的会话对象。
 function sshSessionOnce(params) {
   return new Promise((resolve, reject) => {
     const conn = new SshClient()
+    const sock = params.jump ? openSshJump(params) : undefined
     let ready = false
     conn.on('ready', () => {
       ready = true
@@ -1430,7 +1634,7 @@ function sshSessionOnce(params) {
             }
             conn.exec(cmd, (e, stream) => {
               if (e) return end(rej, e)
-              if (onStdout) stream.on('data', (d) => onStdout(d.toString()))
+              if (onStdout) stream.setEncoding('utf8').on('data', onStdout)
               if (onStderr) stream.stderr.on('data', (d) => onStderr(d.toString()))
               stream.on('close', (code) => end(res, code))
             })
@@ -1441,12 +1645,20 @@ function sshSessionOnce(params) {
             conn.end()
           } catch {
             /* ignore */
+          } finally {
+            sock?.destroy()
           }
         },
       })
     })
     conn.on('error', (e) => {
-      if (!ready) reject(e)
+      if (!ready) {
+        sock?.destroy()
+        reject(e)
+      }
+    })
+    conn.once('close', () => {
+      if (!ready) reject(new Error('Connection lost before handshake'))
     })
     conn.connect({
       host: params.host,
@@ -1456,6 +1668,7 @@ function sshSessionOnce(params) {
       privateKey: params.privateKey || undefined,
       passphrase: params.passphrase || undefined,
       readyTimeout: 25000,
+      sock,
     })
   })
 }
@@ -1464,12 +1677,30 @@ function sshSessionOnce(params) {
 // 原因：feral 对短时间内的多次 SSH 建连会限流（首连OK、二连挂起），必须复用同一连接。
 // 另外对“握手前掉线”做带退避的重试（此时尚未执行任何命令，重连不会产生重复传输）。
 async function sshSession(params, { attempts = 4, delayMs = 5000 } = {}) {
+  const localFeral = NODE_ENV === 'development' && params.mount === '/feral'
+  const jumps = localFeral
+    ? (process.env.FERAL_RCLONE_SSH_JUMPS || '').split(',').map((jump) => jump.trim()).filter(Boolean)
+    : []
+  const forward = localFeral && !jumps.length
+    ? process.env.FERAL_RCLONE_SSH_FORWARD_PORT?.trim()
+    : ''
+  if (forward) {
+    const port = Number(forward)
+    if (!/^\d+$/.test(forward) || port < 1 || port > 65535) {
+      throw new Error('FERAL_RCLONE_SSH_FORWARD_PORT 必须是有效的 TCP 端口')
+    }
+    params = { ...params, host: '127.0.0.1', port }
+  }
   let lastErr
   for (let i = 0; i < attempts; i++) {
     try {
-      return await sshSessionOnce(params)
+      const jump = jumps[i % jumps.length]
+      return await sshSessionOnce(jump ? { ...params, jump } : params)
     } catch (e) {
       lastErr = e
+      if (forward && e.code === 'ECONNREFUSED') {
+        throw new Error(`Feral 本地 SSH 转发未监听（127.0.0.1:${params.port}），请先启动转发`)
+      }
       if (!isSshHandshakeDrop(e) || i === attempts - 1) throw e
       await sleepMs(delayMs)
     }
@@ -1536,57 +1767,86 @@ function buildRcloneScript({ cred, s3, mode, names, items, dstRel }) {
   L.push('cat > "$HOME/.config/rclone/wdm.conf" <<\'WDM_RCLONE_CONF\'')
   L.push(rcloneConfigBody(s3))
   L.push('WDM_RCLONE_CONF')
-  // 3) 逐项传输
+  // 先统计所有目录的实际字节，避免把不同大小的选中项等权计算。
+  if (names.length) L.push('echo @scan')
+  for (const [index, name] of names.entries()) {
+    if (!items.get(name)?.is_dir) continue
+    const src = shq(`${srcBase}/${name}`)
+    L.push(`if SIZE=$("$BIN" size --json ${src}); then printf '@size ${index} %s\\n' "$(printf '%s' "$SIZE" | tr -d '\\n')"; fi`)
+  }
+  // 统计和阶段标记写入同一流，保证切换选中项时不会串到上一项。
   L.push('echo @transfer')
-  for (const name of names) {
+  for (const [index, name] of names.entries()) {
     const isDir = !!items.get(name)?.is_dir
     const src = shq(`${srcBase}/${name}`)
     const key = [s3.bucket, s3.rootFolder, dstRel, name].filter(Boolean).join('/')
     const dst = shq(`${RCLONE_REMOTE}:${key}`)
     const sub = isDir ? verb : mode === 'move' ? 'moveto' : 'copyto'
-    L.push(`echo @file ${name}`)
+    L.push(`echo @item ${index}`)
     L.push(
-      `"$BIN" ${sub} --config "$HOME/.config/rclone/wdm.conf" --s3-no-check-bucket --s3-disable-checksum${uploadConcurrency} --stats 3s --stats-one-line -v ${src} ${dst}`,
+      `"$BIN" ${sub} --config "$HOME/.config/rclone/wdm.conf" --s3-no-check-bucket --s3-disable-checksum${uploadConcurrency} --stats 1s --use-json-log -v ${src} ${dst} 2>&1`,
     )
+    L.push(`echo @item-done ${index}`)
   }
   L.push('echo @done')
   return L.join('\n')
 }
 
-// rclone 进度：解析脚本的阶段标记与 `--stats-one-line` 的百分比
-function rcloneProgressSink(job) {
+const rcloneByteCount = (value) => Number.isFinite(value) && value >= 0 ? value : null
+
+function rcloneProgressSink(job, names, items) {
+  const sizes = names.map((name) => {
+    const item = items.get(name)
+    return item && !item.is_dir ? rcloneByteCount(item.size) : null
+  })
   let buf = ''
-  let current = ''
-  const verb = () => (job.mode === 'move' ? '移动' : '复制')
+  let current = -1
+  let completedBytes = 0
+  const active = () => ({ currentItem: names[current] ?? null, files: [], speedBps: null })
   return (chunk) => {
     buf += chunk
-    const lines = buf.split(/\r|\n/)
+    const lines = buf.split(/\r?\n/)
     buf = lines.pop() || ''
     for (const line of lines) {
-      if (line.includes('@install')) {
-        job.message = '源服务器安装 rclone（下载中）…'
-        continue
-      }
-      if (line.includes('@config')) {
-        job.message = '写入 rclone 配置…'
-        continue
-      }
-      if (line.includes('@transfer')) {
+      if (line === '@install') job.message = '源服务器安装 rclone（下载中）…'
+      else if (line === '@config') job.message = '写入 rclone 配置…'
+      else if (line === '@scan') job.message = '统计源文件大小…'
+      else if (line === '@transfer') {
         job.message = '开始传输…'
-        continue
+        job.totalBytes = sizes.every((size) => size !== null) ? sizes.reduce((sum, size) => sum + size, 0) : null
+      } else if (line === '@done') job.message = '传输完成，刷新缓存…'
+      else if (line.startsWith('@size ')) {
+        const match = line.match(/^@size (\d+) (.+)$/)
+        if (!match || Number(match[1]) >= sizes.length) continue
+        try { sizes[Number(match[1])] = rcloneByteCount(JSON.parse(match[2]).bytes) } catch { /* 总大小保持未知 */ }
+      } else if (line === `@item ${job.done}` && job.done < names.length) {
+        current = job.done
+        Object.assign(job, active(), { message: '正在传输…' })
+      } else if (current >= 0 && line === `@item-done ${current}`) {
+        completedBytes += sizes[current] ?? Math.max(0, job.processedBytes - completedBytes)
+        job.done = current + 1
+        job.progress = job.done
+        current = -1
+        Object.assign(job, active(), { processedBytes: completedBytes })
+      } else if (current >= 0 && line.startsWith('{')) {
+        let stats
+        try { stats = JSON.parse(line).stats } catch { continue }
+        if (!stats) continue
+        const bytes = rcloneByteCount(stats.bytes) ?? 0
+        job.processedBytes = completedBytes + Math.min(bytes, sizes[current] ?? bytes)
+        job.files = (Array.isArray(stats.transferring) ? stats.transferring : [])
+          .filter((file) => typeof file?.name === 'string')
+          .map((file) => ({
+            name: file.name,
+            bytes: rcloneByteCount(file.bytes) ?? 0,
+            totalBytes: rcloneByteCount(file.size),
+            speedBps: rcloneByteCount(file.speedAvg),
+          }))
+        // speedAvg 是每个文件的当前平滑速率；stats.speed 是从任务启动算起的平均速率。
+        job.speedBps = job.files.length && job.files.every((file) => file.speedBps !== null)
+          ? job.files.reduce((sum, file) => sum + file.speedBps, 0)
+          : null
       }
-      if (line.includes('@done')) {
-        job.message = '传输完成，刷新缓存…'
-        continue
-      }
-      const mf = line.match(/@file (.+)$/)
-      if (mf) {
-        current = mf[1].trim()
-        job.message = `${verb()} ${current}…`
-        continue
-      }
-      const mp = line.match(/(\d{1,3})%/)
-      if (mp && current) job.message = `${verb()} ${current} ${Math.min(100, Number(mp[1]))}%`
     }
   }
 }
@@ -1594,23 +1854,53 @@ function rcloneProgressSink(job) {
 // 单引号 shell 转义
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
 
+async function readRcloneMetadata(pathname, body) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await olFetch(pathname, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { ...authHeaders(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        freshConnection: true,
+        signal: AbortSignal.timeout(12000),
+      })
+      const json = await parseJson(res)
+      if (res.status >= 200 && res.status < 300 && json.code === 200) return json.data
+      const error = new Error(json.message || `OpenList HTTP ${res.status}`)
+      error.status = [408, 429, 502, 503, 504].includes(res.status) ? res.status : json.code
+      throw error
+    } catch (e) {
+      const retryable = ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ABORT_ERR', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']
+        .includes(e.code || e.cause?.code) || ['TimeoutError', 'AbortError'].includes(e.name) ||
+        [408, 429, 502, 503, 504].includes(e.status)
+      if (!retryable || attempt >= 2) throw e
+      await sleepMs(500 * (attempt + 1))
+    }
+  }
+}
+
 async function runRcloneTransfer(job, { mode, srcDir, names, dstMount, dstDir }) {
-  const cred = await sftpCredsForPath(srcDir) // remotePath 即 feral 上的源目录
-  const s3 = await s3CredsForMount(dstMount)
+  job.message = '读取 OpenList 挂载配置…'
+  const storages = (await readRcloneMetadata('/api/admin/storage/list'))?.content || []
+  const cred = await sftpCredsForPath(srcDir, storages)
+  const s3 = await s3CredsForMount(dstMount, storages)
 
   // 源目录清单：判定每个名字是文件还是目录
-  const { json } = await olJson('/api/fs/list', { path: srcDir, page: 1, per_page: 0, refresh: false })
-  const items = new Map((json.data?.content || []).map((i) => [i.name, i]))
+  job.message = '读取 OpenList 源目录…'
+  const data = await readRcloneMetadata('/api/fs/list', { path: srcDir, page: 1, per_page: 0, refresh: false })
+  const items = new Map((data?.content || []).map((i) => [i.name, i]))
 
   const dstRel = String(dstDir).slice(normMount(s3.mount).replace(/\/+$/, '').length).replace(/^\/+/, '')
   const script = buildRcloneScript({ cred, s3, mode, names, items, dstRel })
 
   // 一次 SSH 连接、一次 exec 跑完整条链路（feral 每连接只允许一次 exec）
-  job.message = '连接源服务器…'
+  job.message = '连接源服务器 SSH…'
   const session = await sshSession(cred)
   try {
-    const sink = rcloneProgressSink(job)
-    const code = await session.exec(script, { onStdout: sink, onStderr: sink, timeoutMs: 0 })
+    job.message = '启动远端 rclone…'
+    const sink = rcloneProgressSink(job, names, items)
+    const code = await session.exec(script, { onStdout: sink, timeoutMs: 0 })
+    if (code == null) throw new Error('SSH 通道断开，未收到传输结果；请先检查目标目录')
     if (code !== 0) throw new Error(`源服务器 rclone 传输失败（退出码 ${code}）`)
   } finally {
     session.end()
@@ -1625,7 +1915,7 @@ async function runRcloneTransfer(job, { mode, srcDir, names, dstMount, dstDir })
     /* ignore */
   }
   job.state = 'done'
-  job.progress = names.length
+  job.progress = job.done = names.length
   job.message = `完成：${names.length} 项`
 }
 
@@ -1656,11 +1946,15 @@ app.post('/api/rclone/transfer', async (req, res) => {
     return fail(res, new Error('参数不完整'), 400)
   }
   const jobId = crypto.randomUUID()
-  const job = { state: 'running', mode, progress: 0, done: 0, total: names.length, message: '准备中…', error: '' }
+  const job = {
+    state: 'running', mode, progress: 0, done: 0, total: names.length, message: '准备中…', error: '',
+    processedBytes: 0, totalBytes: null, currentItem: null, files: [], speedBps: null,
+  }
   rcloneJobs.set(jobId, job)
   runRcloneTransfer(job, { mode, srcDir, names, dstMount, dstDir: dstDir || '/' }).catch((e) => {
     job.state = 'error'
-    job.error = String(e?.message || e)
+    job.speedBps = null
+    job.error = `${job.message.replace(/…$/, '')}：${String(e?.message || e)}`
     job.message = job.error
   })
   res.json({ code: 200, message: 'success', data: { jobId } })
@@ -1670,6 +1964,144 @@ app.get('/api/rclone/job/:id', (req, res) => {
   const job = rcloneJobs.get(req.params.id)
   if (!job) return fail(res, new Error('任务不存在或已过期'), 404)
   res.json({ code: 200, message: 'success', data: job })
+})
+
+// ---- Feral → 123 云盘：递归 MD5、确认后批量秒传 -----------------------------
+const feralBatchJobs = new Map()
+const feralBatchRead = (url, init, message) =>
+  pan123Read(url, { ...init, signal: AbortSignal.timeout(30_000) }, message)
+const validBatchPath = (p) => typeof p === 'string' && p.length <= 4096 &&
+  p.startsWith('/') && p.slice(1).split('/').every(validBatchName)
+
+async function listFeralBatchDestination(token, parentId) {
+  const items = []
+  const seen = new Set()
+  for (let page = 1; page <= 1000; page++) {
+    const query = new URLSearchParams({
+      parentFileId: String(parentId), limit: '100', page: String(page),
+      orderBy: 'filename', orderDirection: 'asc',
+    })
+    const data = await feralBatchRead(`/api/v1/file/list?${query}`, {
+      headers: { Platform: 'open_platform', Authorization: `Bearer ${token}` },
+    }, '列出 123 目录失败')
+    if (!Array.isArray(data?.fileList)) throw new Error('123 未返回完整的目录列表')
+    for (const item of data.fileList) {
+      const id = item.fileID ?? item.fileId
+      if (id == null || seen.has(id)) throw new Error('123 目录分页结果不完整，请重试')
+      seen.add(id)
+      items.push(item)
+    }
+    if (data.fileList.length < 100) return items
+  }
+  throw new Error('目标目录项目过多，无法确认是否存在同名目录')
+}
+
+function feralBatchJob(id) {
+  for (const [key, job] of feralBatchJobs) {
+    if (job.expiresAt && job.expiresAt <= Date.now()) feralBatchJobs.delete(key)
+  }
+  return feralBatchJobs.get(id)
+}
+
+async function runFeralBatchPhase(job, state, run) {
+  job.expiresAt = null
+  try {
+    await run()
+    job.state = state
+  } catch (error) {
+    job.state = 'error'
+    job.error = error.message
+  } finally {
+    job.current = null
+    job.expiresAt = Date.now() + 2 * 60 * 60 * 1000
+    if (job.state !== 'ready') delete job.entries
+  }
+}
+
+app.post('/api/feral-pan123/batch', (req, res) => {
+  const { srcDir, dstDir, dstMount, names } = req.body || {}
+  if (![srcDir, dstDir, dstMount].every(validBatchPath) ||
+      !(srcDir === '/feral' || srcDir.startsWith('/feral/')) ||
+      !(dstDir === dstMount || dstDir.startsWith(dstMount + '/')) ||
+      !Array.isArray(names) || !names.length || names.length > 100 ||
+      !names.every((name) => validBatchName(name) && Buffer.byteLength(name) <= 255) ||
+      new Set(names).size !== names.length) {
+    return fail(res, new Error('请选择 Feral 下的 1–100 个文件夹，以及对侧 123 云盘目录'), 400)
+  }
+  feralBatchJob()
+  if ([...feralBatchJobs.values()].some((job) => job.state === 'hashing')) {
+    return fail(res, new Error('已有 Feral 批量 MD5 任务正在运行'), 409)
+  }
+  if (feralBatchJobs.size >= 12) {
+    const oldest = [...feralBatchJobs].find(([, job]) => job.state === 'done' || job.state === 'error')
+      || [...feralBatchJobs].find(([, job]) => job.state === 'ready')
+    if (oldest) feralBatchJobs.delete(oldest[0])
+  }
+  const jobId = crypto.randomUUID()
+  const job = {
+    state: 'hashing', dstDir, dstMount, names, current: null, error: null, warning: null,
+    scanned: 0, hashed: 0, processed: 0, uploaded: 0, missed: 0, createdDirs: 0, issues: [],
+  }
+  feralBatchJobs.set(jobId, job)
+  void runFeralBatchPhase(job, 'ready', async () => {
+    const storages = (await readRcloneMetadata('/api/admin/storage/list'))?.content || []
+    if (!storages.some((s) => s.mount_path === dstMount && s.driver === '123 Open')) {
+      throw new Error('对侧挂载不是 123 开放平台')
+    }
+    const cred = await sftpCredsForPath(srcDir, storages)
+    const root = await sftpCredsForPath('/feral', storages)
+    if (cred.mount !== '/feral') throw new Error('源目录不在 Feral SFTP 挂载下')
+    const session = await sshSession(cred)
+    try {
+      job.entries = await scanFeralBatch(job, {
+        session, mountRoot: root.remotePath, remoteDir: cred.remotePath, names,
+      })
+    } finally {
+      session.end()
+    }
+  })
+  res.json({ code: 200, message: 'success', data: { jobId } })
+})
+
+app.get('/api/feral-pan123/batch/:id', (req, res) => {
+  const job = feralBatchJob(req.params.id)
+  if (!job) return fail(res, new Error('任务不存在或已过期'), 404)
+  const { entries, expiresAt, dstMount, ...status } = job
+  res.json({ code: 200, message: 'success', data: status })
+})
+
+app.post('/api/feral-pan123/batch/:id/upload', (req, res) => {
+  const job = feralBatchJob(req.params.id)
+  if (!job) return fail(res, new Error('任务不存在或已过期'), 404)
+  if (job.state !== 'ready') return fail(res, new Error('仅可上传已完成计算且尚未上传的任务'), 409)
+  if ([...feralBatchJobs.values()].some((item) => item.state === 'uploading')) {
+    return fail(res, new Error('已有 Feral 批量秒传任务正在运行'), 409)
+  }
+  job.state = 'uploading'
+  void runFeralBatchPhase(job, 'done', async () => {
+    const storages = (await readRcloneMetadata('/api/admin/storage/list'))?.content || []
+    const { token, parentId } = await prepareReuseContext({
+      dstMount: job.dstMount, dstDir: job.dstDir, storages,
+      listDir: listFeralBatchDestination, read: feralBatchRead,
+    })
+    await uploadFeralBatch(job, {
+      entries: job.entries, names: job.names, parentId,
+      listDir: (pid) => listFeralBatchDestination(token, pid),
+      mkdir: async (pid, name) => {
+        const data = await feralBatchRead('/upload/v1/file/mkdir', {
+          method: 'POST',
+          headers: { ...PAN123_HEADERS(), Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ parentID: pid, name }),
+        }, '创建 123 目录失败')
+        const id = data?.dirID ?? data?.dirId ?? data?.fileID ?? data?.fileId
+        if (!id) throw new Error('创建目录后未取得 ID，未写入此目录')
+        return id
+      },
+      reuse: (pid, file) => reuseWithContext({ token, parentId: pid, signal: AbortSignal.timeout(30_000) }, file),
+      refresh: () => readRcloneMetadata('/api/fs/list', { path: job.dstDir, page: 1, per_page: 0, refresh: true }),
+    })
+  })
+  res.json({ code: 200, message: 'success' })
 })
 
 // ---- SFTP 挂载：后台定期扫描视频文件并计算 MD5（写入旁支 .md5 缓存） ------------
@@ -1874,6 +2306,19 @@ app.post('/api/sftp/md5/scan', async (_req, res) => {
   }
   res.json({ code: 200, message: '已触发扫描', data: scanState })
   void runMd5Scan()
+})
+
+app.post('/api/pan168/search', async (req, res) => {
+  const keyword = typeof req.body?.keyword === 'string' ? req.body.keyword.trim() : ''
+  if (!keyword || keyword.length > 100) {
+    return fail(res, new Error('关键词须为 1 至 100 个字符'), 400)
+  }
+  try {
+    const sections = await searchPan168(keyword)
+    res.json({ code: 200, message: 'success', data: sections })
+  } catch (error) {
+    fail(res, error)
+  }
 })
 
 // ---- PanSou 资源追新 -------------------------------------------------------
@@ -2112,6 +2557,22 @@ async function pansouRunLocked(id) {
 
 // ---- PanSou 路由 ----
 
+const PANSOU_HOT_SOURCES = new Map([
+  ['pan168', getPan168HotCharts],
+  ['iqiyi', getIqiyiHotCharts],
+  ['tencent', getTencentHotCharts],
+])
+
+app.get('/api/pansou/hot', async (req, res) => {
+  const loadCharts = PANSOU_HOT_SOURCES.get(req.query.source ?? 'pan168')
+  if (!loadCharts) return fail(res, new Error('不支持的影视榜单来源'), 400)
+  try {
+    res.json({ code: 200, message: 'success', data: await loadCharts() })
+  } catch (error) {
+    fail(res, error)
+  }
+})
+
 app.get('/api/pansou/settings', (_req, res) => {
   const { settings } = loadPansouConfig()
   res.json({
@@ -2331,6 +2792,392 @@ async function pansouSchedulerTick() {
   }
 }
 setInterval(() => void pansouSchedulerTick(), 60 * 1000)
+
+// ---- Emby 控制面板 ---------------------------------------------------------
+// 目标 Emby 与 Web 管理器同机（阿里云 VPS），后端走 127.0.0.1 直连，避免暴露公网端口。
+// 系统层挂载（rclone/systemd）与容器状态通过 .env 中的 SSH 凭据执行只读查询与「重启服务」。
+
+const EMBY_URL = (process.env.EMBY_URL || 'http://127.0.0.1:5177').replace(/\/+$/, '')
+const EMBY_API_KEY = (process.env.EMBY_API_KEY || '').trim()
+
+// 系统层操作（rclone/systemd/docker）所需 SSH 凭据（默认指向阿里云同机）
+const EMBY_SSH_HOST = (process.env.EMBY_SSH_HOST || '').trim()
+const EMBY_SSH_PORT = Number(process.env.EMBY_SSH_PORT || 22)
+const EMBY_SSH_USER = (process.env.EMBY_SSH_USER || 'root').trim()
+const EMBY_SSH_PASSWORD = process.env.EMBY_SSH_PASSWORD || ''
+
+// 允许通过面板重启的服务（白名单，避免任意命令执行）
+// 容器目标形如 docker:<name>，仅放行名字安全且含 emby 的容器（如 emby / ai-emby）
+const EMBY_RESTART_ALLOW = new Set([
+  'rclone-emby.service',
+  'rclone-emby-cdn.service',
+  'emby-tmdb-hosts.service',
+])
+
+function isAllowedEmbyRestart(target) {
+  if (EMBY_RESTART_ALLOW.has(target)) return true
+  const m = /^docker:([A-Za-z0-9][A-Za-z0-9_.-]*)$/.exec(target)
+  return !!m && /emby/i.test(m[1])
+}
+
+const embyAuthHeaders = () => (EMBY_API_KEY ? { 'X-Emby-Token': EMBY_API_KEY } : {})
+
+// Emby 请求入口：默认 fetch；带鉴权头（query 兜底，兼容只认 api_key 的接口）。
+async function embyFetch(pathname, init = {}) {
+  const headers = { ...(init.headers || {}), ...embyAuthHeaders() }
+  return fetch(EMBY_URL + pathname, { ...init, headers })
+}
+
+async function embyJson(pathname, init = {}) {
+  const res = await embyFetch(pathname, init)
+  const json = await parseJson(res)
+  return { status: res.status, json }
+}
+
+function embyFail(res, e, code = 502) {
+  res.status(code).json({ code, message: `Emby: ${String(e?.message || e)}` })
+}
+
+// Emby 返回的媒体库对象 → 前端友好的结构
+function normalizeEmbyLibrary(f) {
+  return {
+    name: f.Name || '',
+    itemId: f.ItemId || '',
+    collectionType: f.CollectionType || '',
+    paths: Array.isArray(f.Locations) ? f.Locations : [],
+  }
+}
+
+// 兼容 /Library/VirtualFolders 的两种返回形态：
+// 旧版为裸数组 [ ... ]，新版为分页对象 { Items: [ ... ], TotalRecordCount }。
+function embyLibList(json) {
+  if (Array.isArray(json)) return json
+  if (json && Array.isArray(json.Items)) return json.Items
+  return []
+}
+
+app.get('/api/emby/config', (_req, res) => {
+  res.json({ url: EMBY_URL, hasKey: !!EMBY_API_KEY, hasSsh: !!(EMBY_SSH_HOST && EMBY_SSH_PASSWORD) })
+})
+
+// 服务器信息（合并公开信息与鉴权后的详细信息）
+app.get('/api/emby/info', async (_req, res) => {
+  try {
+    const pub = await embyJson('/System/Info/Public')
+    let detail = null
+    if (EMBY_API_KEY) {
+      const d = await embyJson('/System/Info')
+      if (d.status >= 200 && d.status < 300) detail = d.json
+    }
+    res.json({ code: 200, message: 'success', data: { public: pub.json, detail } })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// 列出全部媒体库
+app.get('/api/emby/libraries', async (_req, res) => {
+  try {
+    const { status, json } = await embyJson('/Library/VirtualFolders')
+    if (status < 200 || status >= 300) {
+      return res.status(status).json({ code: status, message: `Emby: ${json?.message || status}` })
+    }
+    res.json({ code: 200, message: 'success', data: embyLibList(json).map(normalizeEmbyLibrary) })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// 内容类型 → Emby 媒体条目类型映射（用于生成新建库的默认 TypeOptions）
+const EMBY_LIBRARY_ITEM_TYPES = {
+  movies: ['Movie'],
+  tvshows: ['Series', 'Season', 'Episode'],
+  mixed: ['Movie', 'Series', 'Season', 'Episode'],
+}
+
+// 新建库默认的元数据语言 / 国家（与现有「COS Emby」库保持一致）
+const EMBY_DEFAULT_METADATA_LANGUAGE = 'zh-CN'
+const EMBY_DEFAULT_METADATA_COUNTRY = 'CN'
+
+// 取 Emby 官方默认库选项，生成指定条目类型的 TypeOptions（补齐元数据/图片抓取器）
+async function embyDefaultTypeOptions(itemTypes) {
+  const { status, json } = await embyJson('/Libraries/AvailableOptions')
+  if (status < 200 || status >= 300 || !Array.isArray(json?.TypeOptions)) return []
+  const byType = new Map(json.TypeOptions.map((t) => [t.Type, t]))
+  const names = (arr) => (Array.isArray(arr) ? arr.map((f) => f.Name) : [])
+  return itemTypes
+    .map((type) => byType.get(type))
+    .filter(Boolean)
+    .map((t) => ({
+      Type: t.Type,
+      MetadataFetchers: names(t.MetadataFetchers),
+      MetadataFetcherOrder: names(t.MetadataFetchers),
+      ImageFetchers: names(t.ImageFetchers),
+      ImageFetcherOrder: names(t.ImageFetchers),
+      ImageOptions: [],
+    }))
+}
+
+// 新建媒体库
+app.post('/api/emby/libraries', async (req, res) => {
+  try {
+    const { name, collectionType = 'movies', paths = [] } = req.body || {}
+    if (!name) return res.status(400).json({ code: 400, message: '缺少媒体库名称' })
+    const list = (Array.isArray(paths) ? paths : []).filter(Boolean)
+    const qs = buildQuery({ name, collectionType, refreshLibrary: 'false' })
+    // 补齐默认库选项：语言/国家 + 按内容类型生成的抓取器（缺这些会建出「空配置」库，扫不出剧集）
+    const itemTypes = EMBY_LIBRARY_ITEM_TYPES[collectionType] || []
+    let typeOptions = []
+    if (itemTypes.length) {
+      try {
+        typeOptions = await embyDefaultTypeOptions(itemTypes)
+      } catch {
+        typeOptions = []
+      }
+    }
+    const body = {
+      LibraryOptions: {
+        PathInfos: list.map((p) => ({ Path: p })),
+        PreferredMetadataLanguage: EMBY_DEFAULT_METADATA_LANGUAGE,
+        MetadataCountryCode: EMBY_DEFAULT_METADATA_COUNTRY,
+        ContentType: collectionType,
+        TypeOptions: typeOptions,
+      },
+    }
+    const { status, json } = await embyJson('/Library/VirtualFolders' + qs, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (status < 200 || status >= 300) {
+      return res.status(status).json({ code: status, message: `Emby: ${json?.message || json?.Message || status}` })
+    }
+    res.json({ code: 200, message: '已创建媒体库' })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// 删除媒体库
+app.delete('/api/emby/libraries', async (req, res) => {
+  try {
+    const name = String(req.query.name || '')
+    if (!name) return res.status(400).json({ code: 400, message: '缺少媒体库名称' })
+    // Emby 的 DELETE /Library/VirtualFolders 只认 Id（传 name 会 500 "Object reference not set"），
+    // 故先按名称查出 ItemId，再按 Id 删除。
+    const lr = await embyJson('/Library/VirtualFolders')
+    if (lr.status < 200 || lr.status >= 300) {
+      return res.status(lr.status || 502).json({ code: lr.status || 502, message: 'Emby: 无法读取媒体库列表' })
+    }
+    const lib = embyLibList(lr.json).find((x) => x.Name === name)
+    if (!lib) return res.status(404).json({ code: 404, message: `未找到媒体库「${name}」` })
+    const qs = buildQuery({ Id: lib.ItemId, refreshLibrary: 'true' })
+    const { status, json } = await embyJson('/Library/VirtualFolders' + qs, { method: 'DELETE' })
+    if (status < 200 || status >= 300) {
+      return res.status(status).json({ code: status, message: `Emby: ${json?.message || json?.Message || status}` })
+    }
+    res.json({ code: 200, message: '已删除媒体库' })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// 向媒体库新增目录
+app.post('/api/emby/libraries/paths', async (req, res) => {
+  try {
+    const { name, path: p } = req.body || {}
+    if (!name || !p) return res.status(400).json({ code: 400, message: '缺少媒体库名称或目录路径' })
+    const qs = buildQuery({ refreshLibrary: 'false' })
+    const body = { Name: name, PathInfo: { Path: p } }
+    const { status, json } = await embyJson('/Library/VirtualFolders/Paths' + qs, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (status < 200 || status >= 300) {
+      return res.status(status).json({ code: status, message: `Emby: ${json?.message || json?.Message || status}` })
+    }
+    res.json({ code: 200, message: '已添加目录' })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// 从媒体库移除目录
+app.delete('/api/emby/libraries/paths', async (req, res) => {
+  try {
+    const name = String(req.query.name || '')
+    const p = String(req.query.path || '')
+    if (!name || !p) return res.status(400).json({ code: 400, message: '缺少媒体库名称或目录路径' })
+    const qs = buildQuery({ name, path: p, refreshLibrary: 'false' })
+    const { status, json } = await embyJson('/Library/VirtualFolders/Paths' + qs, { method: 'DELETE' })
+    if (status < 200 || status >= 300) {
+      return res.status(status).json({ code: status, message: `Emby: ${json?.message || json?.Message || status}` })
+    }
+    res.json({ code: 200, message: '已移除目录' })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// 刷新媒体库：不传 itemId 刷新全部，传则刷新指定库
+app.post('/api/emby/refresh', async (req, res) => {
+  try {
+    const itemId = String(req.body?.itemId || '')
+    const recursive = req.body?.recursive !== false
+    const pathname = itemId
+      ? `/Items/${encodeURIComponent(itemId)}/Refresh` + buildQuery({ Recursive: recursive ? 'true' : 'false' })
+      : '/Library/Refresh'
+    const { status, json } = await embyJson(pathname, { method: 'POST' })
+    if (status < 200 || status >= 300) {
+      return res.status(status).json({ code: status, message: `Emby: ${json?.message || json?.Message || status}` })
+    }
+    res.json({ code: 200, message: itemId ? '已触发该媒体库刷新' : '已触发全部媒体库刷新' })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// 只读诊断：列出媒体库条目并标注缺失字段，用于排查客户端渲染报错（如 reading 'includes'）
+// 纯查询，不修改任何数据。参数：parentId（库 ItemId，可空=全部）、recursive、limit。
+app.get('/api/emby/items', async (req, res) => {
+  try {
+    const parentId = String(req.query.parentId || '')
+    const recursive = req.query.recursive !== 'false'
+    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 1000)
+    const fields = 'Path,LocationType,MediaSources,Container,Type,MediaType,IsFolder'
+    const qs = buildQuery({
+      ParentId: parentId || undefined,
+      Recursive: recursive ? 'true' : 'false',
+      Limit: String(limit),
+      Fields: fields,
+      api_key: EMBY_API_KEY || undefined,
+    })
+    const { status, json } = await embyJson('/Items' + qs)
+    if (status < 200 || status >= 300) {
+      return res.status(status).json({ code: status, message: `Emby: ${json?.message || json?.Message || status}` })
+    }
+    const raw = Array.isArray(json?.Items) ? json.Items : []
+    const EXPECT = ['Type', 'LocationType', 'Path', 'Container']
+    const items = raw.map((it) => ({
+      id: it.Id || '',
+      name: it.Name || '',
+      type: it.Type || '',
+      isFolder: !!it.IsFolder,
+      locationType: it.LocationType || '',
+      path: it.Path || '',
+      container: it.Container || '',
+      mediaSources: Array.isArray(it.MediaSources) ? it.MediaSources.length : 0,
+      missing: EXPECT.filter((k) => it[k] === undefined || it[k] === null || it[k] === ''),
+    }))
+    res.json({
+      code: 200,
+      message: 'success',
+      data: { total: json?.TotalRecordCount ?? items.length, count: items.length, items },
+    })
+  } catch (e) {
+    embyFail(res, e)
+  }
+})
+
+// ---- Emby 系统层：挂载与服务状态（SSH 只读） ------------------------------
+
+function embySshCred() {
+  if (!EMBY_SSH_HOST || !EMBY_SSH_PASSWORD) {
+    throw new Error('未配置 Emby SSH 凭据（EMBY_SSH_HOST / EMBY_SSH_PASSWORD）')
+  }
+  return { host: EMBY_SSH_HOST, port: EMBY_SSH_PORT, username: EMBY_SSH_USER, password: EMBY_SSH_PASSWORD }
+}
+
+async function embySshRun(script, { timeoutMs = 30000 } = {}) {
+  const session = await sshSession(embySshCred())
+  let out = ''
+  let err = ''
+  try {
+    const code = await session.exec(script, {
+      onStdout: (d) => (out += d),
+      onStderr: (d) => (err += d),
+      timeoutMs,
+    })
+    return { code, out, err }
+  } finally {
+    session.end()
+  }
+}
+
+// 采集服务/容器/挂载状态：远端输出 TSV，Node 侧解析为结构化 JSON
+const EMBY_STATUS_SCRIPT = [
+  'set +e',
+  'for s in rclone-emby.service rclone-emby-cdn.service emby-tmdb-hosts.service; do',
+  '  act=$(systemctl show -p ActiveState --value "$s" 2>/dev/null)',
+  '  sub=$(systemctl show -p SubState --value "$s" 2>/dev/null)',
+  '  since=$(systemctl show -p ExecMainStartTimestamp --value "$s" 2>/dev/null)',
+  '  printf "SVC\\t%s\\t%s\\t%s\\t%s\\n" "$s" "$act" "$sub" "$since"',
+  'done',
+  'docker ps -a --format "{{.Names}}" 2>/dev/null | grep -i emby | while IFS= read -r n; do',
+  '  cs=$(docker inspect -f "{{.State.Status}}|{{.State.StartedAt}}" "$n" 2>/dev/null)',
+  '  printf "DOCKER\\t%s\\t%s\\n" "$n" "$cs"',
+  'done',
+  'for m in /srv/emby-cos /srv/emby-cdn; do',
+  '  src=$(findmnt -no SOURCE --target "$m" 2>/dev/null)',
+  '  printf "MOUNT\\t%s\\t%s\\n" "$m" "$src"',
+  'done',
+].join('\n')
+
+function parseEmbyStatus(out) {
+  const services = []
+  const containers = []
+  const mounts = []
+  for (const line of String(out || '').split('\n')) {
+    if (!line.trim()) continue
+    const cols = line.split('\t')
+    if (cols[0] === 'SVC') {
+      services.push({ name: cols[1] || '', active: cols[2] || '', sub: cols[3] || '', since: cols[4] || '' })
+    } else if (cols[0] === 'DOCKER' && cols[1]) {
+      const [status = '', startedAt = ''] = String(cols[2] || '').split('|')
+      containers.push({ name: cols[1], status, startedAt })
+    } else if (cols[0] === 'MOUNT') {
+      const source = cols[2] || ''
+      mounts.push({ target: cols[1] || '', source, mounted: !!source })
+    }
+  }
+  // 主容器：优先取运行中的（多个运行则优先名字含 ai-emby 的），否则取第一个
+  const container =
+    containers.find((c) => c.status === 'running' && /ai.?emby/i.test(c.name)) ||
+    containers.find((c) => c.status === 'running') ||
+    containers[0] ||
+    null
+  return { services, containers, container, mounts }
+}
+
+app.get('/api/emby/system/status', async (_req, res) => {
+  try {
+    const { out, err, code } = await embySshRun(EMBY_STATUS_SCRIPT)
+    res.json({ code: 200, message: 'success', data: { ...parseEmbyStatus(out), sshExit: code, stderr: err.trim() } })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
+// 重启白名单内的服务 / 容器
+app.post('/api/emby/system/restart', async (req, res) => {
+  try {
+    const target = String(req.body?.target || '')
+    if (!isAllowedEmbyRestart(target)) {
+      return res.status(400).json({ code: 400, message: `不允许重启该目标：${target || '(空)'}` })
+    }
+    const cmd = target.startsWith('docker:')
+      ? `docker restart ${target.slice('docker:'.length)}`
+      : `systemctl restart ${target} && systemctl is-active ${target}`
+    const { out, err, code } = await embySshRun(cmd, { timeoutMs: 60000 })
+    if (code !== 0) {
+      return res.status(502).json({ code: 502, message: `重启失败：${err.trim() || out.trim() || `exit ${code}`}` })
+    }
+    res.json({ code: 200, message: `已重启 ${target}`, data: { output: out.trim() } })
+  } catch (e) {
+    fail(res, e)
+  }
+})
 
 // ---- 生产环境托管前端静态资源 --------------------------------------------
 

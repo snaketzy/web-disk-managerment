@@ -61,10 +61,14 @@
 | Web 管理器 | `wdm.laybackzzz.com`（端口 3001，pm2 托管） |
 | OpenList 主站 | `openlist.laybackzzz.com`（端口 5244，systemd 托管） |
 | OpenList 直连入口 | 阿里云 `139.196.121.33:8080` → 5244 |
+| Emby 主站 | `emby.laybackzzz.com`（Vultr nginx :80 → 阿里云 `139.196.121.33:5177`；回源 Host 固定为 IP 以绕过阿里云 ICP 拦截） |
+| Emby 控制面板 | 生产 Web 管理器内「Emby」Tab（Vultr `45.32.56.92`，跨机访问阿里云 Emby + SSH） |
 | 主要 VPS | Vultr `45.32.56.92`（宝塔）；阿里云 `139.196.121.33` |
 | 环境变量 | `OPENLIST_URL`、`OPENLIST_TOKEN`、`PORT=3001` |
 
 ## 项目资产（docs/）
 
 - [docs/emby-strm-123-direct-link.md](docs/emby-strm-123-direct-link.md)：Emby + strm + 123 云盘直链 + COS 集成方案（讨论结论归档）。涵盖 strm 本质、链路可行性、直链安全防护与流量代价、接口间接层模式、IP 白名单纠正、与 `server/index.mjs` 现有能力的衔接及待办。
+- [docs/emby-knowledge-base.md](docs/emby-knowledge-base.md)：跨仓库 Emby 知识库（§0 来源索引～§15 参考来源）。汇总 web-disk-managerment / batch-upload-HLS-to-R2 / pt-download / vidday 各项目中与 Emby 相关的文档与配置（用户指定排除 `ai-emby`）。涵盖 strm 基础规则、Emby 两种播放模式、123 直链硬约束与 URL 鉴权签名、IP 白名单纠正、核心权衡、泄露途径、签名更新与重扫、COS 桶权限取舍、接口间接层、本项目代码衔接、跨项目素材、阿里云 Emby 部署实况（含封面本地化落盘路径与图片上传接口）及待办。
+- [docs/strm-123直链-COS-方案评估.md](docs/strm-123直链-COS-方案评估.md)：Emby STRM × 123 直链 × COS 方案评估。涵盖 STRM 与直链基本规则、目标方案、技术链路可行性、硬性前提、直链过期风险、安全分析（STRM/直链泄露途径）、建议落地形态与待确认项。
 
