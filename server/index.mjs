@@ -4,6 +4,7 @@ import multer from 'multer'
 import { Client as SshClient } from 'ssh2'
 import path from 'node:path'
 import fs from 'node:fs'
+import os from 'node:os'
 import http from 'node:http'
 import https from 'node:https'
 import crypto from 'node:crypto'
@@ -14,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { getPan168HotCharts, searchPan168 } from './pan168.mjs'
 import { getIqiyiHotCharts, getTencentHotCharts } from './hot-charts.mjs'
 import { scanFeralBatch, uploadFeralBatch, validBatchName } from './feral-pan123-batch.mjs'
+import { createPlaybackCache, probeVideoDurationOnEmby } from './pan123-playback-cache.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -51,6 +53,23 @@ const STRM_FILE_ID_PATTERN = /^[1-9][0-9]{0,18}$/
 const PAN123_AUTH_KEY = (process.env.PAN123_AUTH_KEY || '').trim()
 // 签名有效期（秒）：需覆盖单次播放（含暂停后 seek 复用同一 URL），默认 6 小时
 const PAN123_AUTH_TTL = Number(process.env.PAN123_AUTH_TTL || 21600)
+const pan123LegacyCacheFile = process.env.PAN123_PLAYBACK_CACHE_FILE || path.join(
+  os.homedir(), '.local', 'state', 'web-disk-managerment', `pan123-playback-${NODE_ENV}.json`,
+)
+const pan123Playback = createPlaybackCache({
+  filename: process.env.PAN123_PLAYBACK_DB_FILE || `${pan123LegacyCacheFile.replace(/\.json$/i, '')}.sqlite`,
+  legacyFilename: pan123LegacyCacheFile,
+  namespace: crypto.createHmac('sha256', STRM_FILE_ID_SECRET)
+    .update(JSON.stringify([OPENLIST_URL, PAN123_AUTH_KEY])).digest('hex'),
+  probe: process.env.PAN123_PROBE_ON_EMBY === '1' ? probePan123OnEmby : undefined,
+  onError: (error) => console.warn('[pan123-playback] cache I/O:', error.code || error.name),
+})
+
+function invalidatePan123Playback(...paths) {
+  if (paths.some((p) => p === '/123pan' || String(p || '').startsWith('/123pan/'))) {
+    pan123Playback.invalidateLinks()
+  }
+}
 
 // 123 直链 / 令牌内存缓存：Emby 对 strm 走「代理转发」，播放器每发一个 Range 请求都会命中
 // /api/stream/resolve，而 resolve 每次现取直链要 5 次 123 API 往返（token + 逐级列目录 +
@@ -268,6 +287,9 @@ app.get('/api/fs/get', async (req, res) => {
 const forward = (pathname) => async (req, res) => {
   try {
     const { status, json } = await olJson(pathname, req.body)
+    if (json?.code === 200 && pathname !== '/api/fs/mkdir') {
+      invalidatePan123Playback(req.body?.path, req.body?.dir)
+    }
     res.status(status).json(json)
   } catch (e) {
     fail(res, e)
@@ -294,6 +316,7 @@ async function runFsTransfer(job, { mode, src_dir, dst_dir, names }) {
     job.message = json?.message || '操作失败'
     return
   }
+  if (mode === 'move') invalidatePan123Playback(src_dir, dst_dir)
   // 两种成功形态：返回 tasks（OpenList 侧异步任务，进度见底部任务栏）；无 tasks 表示同步完成
   const tasks = json?.data?.tasks
   job.taskCount = Array.isArray(tasks) ? tasks.length : 0
@@ -856,7 +879,7 @@ async function pan123FileId(token, segments, listDir = pan123List) {
 
 // 给 123 直链追加 URL 鉴权签名（账号开启 URL鉴权 后必需）。
 // 未配置鉴权密钥时原样返回；解析失败也原样返回（保持向后兼容）。
-function pan123SignDirectLink(rawUrl) {
+function pan123SignDirectLink(rawUrl, signedAtSec = Math.floor(Date.now() / 1000), ttlSec = PAN123_AUTH_TTL) {
   if (!PAN123_AUTH_KEY) return rawUrl
   let uid = ''
   let path = ''
@@ -868,7 +891,7 @@ function pan123SignDirectLink(rawUrl) {
     return rawUrl
   }
   if (!uid) return rawUrl
-  const expire = Math.floor(Date.now() / 1000) + PAN123_AUTH_TTL
+  const expire = signedAtSec + ttlSec
   const rand = Math.floor(Math.random() * 1e6)
   const md5 = crypto.createHash('md5').update(`${path}-${expire}-${rand}-${uid}-${PAN123_AUTH_KEY}`).digest('hex')
   const authKey = `${expire}-${rand}-${uid}-${md5}`
@@ -888,7 +911,7 @@ async function pan123LinkEntry(filePath, batch) {
   return entry
 }
 
-async function pan123LinkById(token, fileId, read = pan123Read) {
+async function pan123RawLinkById(token, fileId, read = pan123Read) {
   const query = new URLSearchParams({ fileID: String(fileId) })
   const data = await read(`/api/v1/direct-link/url?${query}`, {
     headers: {
@@ -899,7 +922,37 @@ async function pan123LinkById(token, fileId, read = pan123Read) {
   }, '获取 123 直链失败')
   const url = data?.url
   if (typeof url !== 'string' || !url) throw new Error('123 未返回有效直链')
-  return { rawUrl: url, url: pan123SignDirectLink(url), expiresAt: Date.now() + PAN123_CACHE_TTL * 1000 }
+  return url
+}
+
+async function pan123LinkById(token, fileId, read = pan123Read) {
+  const rawUrl = await pan123RawLinkById(token, fileId, read)
+  return { rawUrl, url: pan123SignDirectLink(rawUrl), expiresAt: Date.now() + PAN123_CACHE_TTL * 1000 }
+}
+
+function pan123PlaybackTarget(url) {
+  const target = new URL(url)
+  if (target.protocol !== 'https:' || !target.hostname.endsWith('.cdn.123clouddisk.com') ||
+      target.username || target.password || target.port || /[\r\n]/.test(url)) {
+    throw new Error('123 返回了不受支持的播放地址')
+  }
+  return target
+}
+
+function resolvePan123Playback(fileId, batch) {
+  return pan123Playback.get(fileId, async (requiredSec) => {
+    const { ClientID, ClientSecret } = await pan123CredsForPath('/123pan', batch?.loadStorages)
+    const token = await (batch ? batch.token(ClientID, ClientSecret) : pan123Token(ClientID, ClientSecret))
+    const raw = pan123PlaybackTarget(await pan123RawLinkById(token, fileId, batch?.read))
+    if (!PAN123_AUTH_KEY) return { signedUrl: raw.href }
+    raw.searchParams.delete('auth_key')
+    const signedAtSec = Math.floor(Date.now() / 1000)
+    const configuredTTL = Number.isFinite(PAN123_AUTH_TTL) ? Math.ceil(PAN123_AUTH_TTL) : 21600
+    const signedUrl = pan123SignDirectLink(raw.href, signedAtSec, Math.max(configuredTTL, requiredSec + 1))
+    const expiresSec = Number(new URL(signedUrl).searchParams.get('auth_key')?.split('-')[0])
+    if (!Number.isSafeInteger(expiresSec) || expiresSec <= signedAtSec) throw new Error('生成 123 播放签名失败')
+    return { signedUrl, signedAt: signedAtSec * 1000, signatureExpiresAt: expiresSec * 1000 }
+  })
 }
 
 async function pan123DirectLink(filePath) {
@@ -1215,6 +1268,7 @@ async function strmContentUrl(filePath, batch) {
   if (typeof id === 'number' && !Number.isSafeInteger(id)) throw new Error('123 返回的 fileID 超出安全整数范围')
   const fileId = String(id)
   if (!STRM_FILE_ID_PATTERN.test(fileId)) throw new Error('123 返回的 fileID 无效')
+  await pan123Playback.ensureDuration(fileId, () => resolvePan123Playback(fileId, batch))
   return `${origin.origin}/api/stream/pan123/${fileId}?sign=${strmFileIdSignature(fileId).toString('hex')}`
 }
 
@@ -1408,15 +1462,10 @@ app.get('/api/stream/pan123/:fileId', async (req, res) => {
     return fail(res, new Error('签名无效'), 403)
   }
   try {
-    const { ClientID, ClientSecret } = await pan123CredsForPath('/123pan')
-    const token = await pan123Token(ClientID, ClientSecret)
-    const { url } = await pan123LinkById(token, fileId)
-    const target = new URL(url)
-    if (target.protocol !== 'https:' || !target.hostname.endsWith('.cdn.123clouddisk.com') ||
-        target.username || target.password || target.port || /[\r\n]/.test(url)) {
-      throw new Error('123 返回了不受支持的播放地址')
-    }
+    const url = await resolvePan123Playback(fileId)
+    const target = pan123PlaybackTarget(url)
     res.status(302).set('Location', target.href).end()
+    void pan123Playback.ensureDuration(fileId, () => target.href)
   } catch (e) {
     fail(res, e)
   }
@@ -1619,7 +1668,7 @@ function sshSessionOnce(params) {
       ready = true
       resolve({
         // 在会话上执行一条命令，返回退出码；timeoutMs：0=不限
-        exec(cmd, { onStdout, onStderr, timeoutMs = 0 } = {}) {
+        exec(cmd, { input, onStdout, onStderr, timeoutMs = 0 } = {}) {
           return new Promise((res, rej) => {
             let timer = null
             let done = false
@@ -1636,7 +1685,9 @@ function sshSessionOnce(params) {
               if (e) return end(rej, e)
               if (onStdout) stream.setEncoding('utf8').on('data', onStdout)
               if (onStderr) stream.stderr.on('data', (d) => onStderr(d.toString()))
+              stream.on('error', (error) => end(rej, error))
               stream.on('close', (code) => end(res, code))
+              if (input !== undefined) stream.end(input)
             })
           })
         },
@@ -1667,7 +1718,9 @@ function sshSessionOnce(params) {
       password: params.password || undefined,
       privateKey: params.privateKey || undefined,
       passphrase: params.passphrase || undefined,
-      readyTimeout: 25000,
+      readyTimeout: params.readyTimeout ?? 25000,
+      hostVerifier: params.hostVerifier,
+      algorithms: params.algorithms,
       sock,
     })
   })
@@ -3087,6 +3140,27 @@ function embySshCred() {
     throw new Error('未配置 Emby SSH 凭据（EMBY_SSH_HOST / EMBY_SSH_PASSWORD）')
   }
   return { host: EMBY_SSH_HOST, port: EMBY_SSH_PORT, username: EMBY_SSH_USER, password: EMBY_SSH_PASSWORD }
+}
+
+async function probePan123OnEmby(url) {
+  const cred = embySshCred()
+  const portText = (process.env.PAN123_PROBE_SSH_LOOPBACK_PORT || '').trim()
+  const port = Number(portText)
+  if (portText && (!/^\d+$/.test(portText) || port < 1 || port > 65535)) return null
+  const fingerprint = (process.env.PAN123_PROBE_SSH_FINGERPRINT || '').trim()
+  if (!/^SHA256:[A-Za-z0-9+/]{43}$/.test(fingerprint)) return null
+  const session = await sshSessionOnce({
+    ...cred,
+    ...(portText ? { host: '127.0.0.1', port } : {}),
+    readyTimeout: 14000,
+    algorithms: { serverHostKey: ['ssh-ed25519'] },
+    hostVerifier: (key) => `SHA256:${crypto.createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}` === fingerprint,
+  })
+  try {
+    return await probeVideoDurationOnEmby(url, session.exec)
+  } finally {
+    session.end()
+  }
 }
 
 async function embySshRun(script, { timeoutMs = 30000 } = {}) {
