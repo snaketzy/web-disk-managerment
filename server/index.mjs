@@ -1507,6 +1507,9 @@ const rcloneConfigBody = (s3) => {
 function buildRcloneScript({ cred, s3, mode, names, items, dstRel }) {
   const srcBase = String(cred.remotePath || '').replace(/\/+$/, '')
   const verb = mode === 'move' ? 'move' : 'copy'
+  const uploadConcurrency = normMount(cred.mount) === '/feral' && rcloneProviderFor(s3.endpoint) === 'Cloudflare'
+    ? ' --s3-upload-concurrency 12'
+    : ''
   const L = []
   L.push('set -e')
   L.push('exec </dev/null')
@@ -1543,7 +1546,7 @@ function buildRcloneScript({ cred, s3, mode, names, items, dstRel }) {
     const sub = isDir ? verb : mode === 'move' ? 'moveto' : 'copyto'
     L.push(`echo @file ${name}`)
     L.push(
-      `"$BIN" ${sub} --config "$HOME/.config/rclone/wdm.conf" --s3-no-check-bucket --s3-disable-checksum --stats 3s --stats-one-line -v ${src} ${dst}`,
+      `"$BIN" ${sub} --config "$HOME/.config/rclone/wdm.conf" --s3-no-check-bucket --s3-disable-checksum${uploadConcurrency} --stats 3s --stats-one-line -v ${src} ${dst}`,
     )
   }
   L.push('echo @done')
