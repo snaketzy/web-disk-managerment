@@ -292,7 +292,7 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
   }
 
   return (
-    <div className="pansou-section">
+    <div className="pansou-section pansou-search-section">
       {!configured && (
         <div className="pansou-notice">
           尚未配置盘搜服务地址。
@@ -348,7 +348,7 @@ function SearchView({ cloudTypes, sources, configured, onOpenSettings, onTransfe
       </div>
       {msg && <div className="pansou-msg">{msg}</div>}
       {result && result.length > 0 && (
-        <div className="pansou-list">
+        <div className="pansou-list pansou-search-results" role="region" aria-label="PanSou 搜索结果" tabIndex={0}>
           <div className="pansou-list-head">共 {result.length} 条结果</div>
           <div className="pansou-check-bar">
             <select

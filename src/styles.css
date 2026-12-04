@@ -1347,6 +1347,26 @@ body {
   gap: 8px;
 }
 
+.pansou-search-section {
+  height: 100%;
+}
+
+.pansou-search-section > :not(.pansou-search-results) {
+  flex: none;
+}
+
+.pansou-search-results {
+  flex: 1;
+  /* Keep some room for results even when filters fill a short viewport. */
+  min-height: min(10rem, 40vh);
+  overflow-y: auto;
+}
+
+.pansou-search-results:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 /* 转存弹窗内的文件列表：限高并独立滚动，保证标题与底部按钮可见 */
 .pansou-list-scroll {
   max-height: 46vh;
