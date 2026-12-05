@@ -674,7 +674,7 @@ export default function Panel({ side }: { side: Side }) {
   const doRename = async () => {
     if (selectedNames.length !== 1) return
     const current = selectedNames[0]
-    const input = await prompt({ title: '重命名', label: '新名称', defaultValue: current })
+    const input = await prompt({ title: '重命名', label: '新名称', defaultValue: current, wide: true })
     if (!input || input === current) return
     const res = await rename({ path: joinPath(panel.path, current), name: input })
     if ('error' in res) setError('重命名失败')

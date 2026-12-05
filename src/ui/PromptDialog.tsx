@@ -7,6 +7,7 @@ interface PromptOptions {
   defaultValue?: string
   placeholder?: string
   okText?: string
+  wide?: boolean
 }
 
 interface ConfirmOptions {
@@ -79,7 +80,10 @@ export function PromptProvider({ children }: { children: ReactNode }) {
       {children}
       {dialog && (
         <div className="modal-overlay" onMouseDown={() => settle(dialog.kind === 'prompt' ? null : false)}>
-          <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
+          <div
+            className={dialog.kind === 'prompt' && dialog.wide ? 'modal modal-prompt-wide' : 'modal'}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
             <div className="modal-title">{dialog.title}</div>
             {dialog.kind === 'prompt' ? (
               <form

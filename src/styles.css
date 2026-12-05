@@ -493,6 +493,11 @@ body {
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
 
+.modal-prompt-wide {
+  width: min(680px, 100%);
+  min-width: 0;
+}
+
 .modal-title {
   font-size: 14px;
   font-weight: 600;
