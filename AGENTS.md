@@ -17,6 +17,7 @@
 - 远程部署环境：Vultr VPS (45.32.56.92)，使用宝塔面板管理；另有一台阿里云 VPS (139.196.121.33) 用于 OpenList 8080 入口与上传测速。
 - 域名配置：`wdm.laybackzzz.com` → 本系统 (3001)；`openlist.laybackzzz.com` → OpenList (5244)。
 - SSL 约束：源站仅开放 80 端口，Cloudflare 必须设置为 "Flexible" 模式。
+- **域名备案与 Emby 播放入口（截至 2026-12-05）**：`laybackzzz.com` 暂无 ICP 备案计划，不将备案作为当前播放方案的前置条件；本项目使用的 Emby 客户端不支持以 IP 字面量作为播放地址，`.strm` 和客户端可见的播放跳转必须使用域名。服务器之间使用 IP 回源不等于向客户端提供 IP 播放地址。
 - **123 云盘上传约束**：禁止使用海外节点进行 123 云盘的大文件中转上传。
 - **123 云盘 API 限制**：开放平台 API 对新文件上传有 10GB 上限；若 MD5 命中实现秒传，则不受此限制。
 - **秒传功能约束**：前端 `Panel.tsx` 仅在对侧驱动为 `123 Open` 时启用秒传按钮；对侧为 115 Cloud 等其它驱动时禁用并提示原因。
@@ -68,7 +69,8 @@
 
 ## 项目资产（docs/）
 
+- **进度与提交检查点**：播放入口改造使用 `docs/123直链鉴权缓存-进度.md`，由执行者逐文件更新未开始、进行中、已完成状态及已定约定（文件名、编号、节号）；实现及验证完成后作为提交检查点，仅在用户明确同意时提交。若使用多 Agent，任务单元之间不共享上下文，每个单元须有书面任务说明及交接物。
+
 - [docs/emby-strm-123-direct-link.md](docs/emby-strm-123-direct-link.md)：Emby + strm + 123 云盘直链 + COS 集成方案（讨论结论归档）。涵盖 strm 本质、链路可行性、直链安全防护与流量代价、接口间接层模式、IP 白名单纠正、与 `server/index.mjs` 现有能力的衔接及待办。
 - [docs/emby-knowledge-base.md](docs/emby-knowledge-base.md)：跨仓库 Emby 知识库（§0 来源索引～§15 参考来源）。汇总 web-disk-managerment / batch-upload-HLS-to-R2 / pt-download / vidday 各项目中与 Emby 相关的文档与配置（用户指定排除 `ai-emby`）。涵盖 strm 基础规则、Emby 两种播放模式、123 直链硬约束与 URL 鉴权签名、IP 白名单纠正、核心权衡、泄露途径、签名更新与重扫、COS 桶权限取舍、接口间接层、本项目代码衔接、跨项目素材、阿里云 Emby 部署实况（含封面本地化落盘路径与图片上传接口）及待办。
 - [docs/strm-123直链-COS-方案评估.md](docs/strm-123直链-COS-方案评估.md)：Emby STRM × 123 直链 × COS 方案评估。涵盖 STRM 与直链基本规则、目标方案、技术链路可行性、硬性前提、直链过期风险、安全分析（STRM/直链泄露途径）、建议落地形态与待确认项。
-

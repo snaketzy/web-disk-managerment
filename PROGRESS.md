@@ -1503,3 +1503,10 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - [x] 生产备份 `/opt/web-disk-manager.strm-generator-backup.ZgP2Wn`；只替换 `server/index.mjs`（SHA-256 `71c71e1b6ec058be60d799d14daf42eaca4fdf4decaa56d95fef2b91fa996bf7`）并重启 WDM。保留当时最新生产前端 `index-983c2b337c27.js`；未改配置、未重扫 Emby、未重跑存量迁移。
 - [x] 生产模拟写入回归、真实 123 源只读生成 fileID、公网首页及现有签名地址 302 均通过。未向生产媒体库写入测试文件。
 - 维护：执行人每完成一份文件或验收步骤即更新本节。隔离制品验证、生产验收为检查点；未经明确同意不提交或推送。
+
+## JVE 热搜榜跨项目调用规则
+
+- [x] [热搜榜跨项目调用规则](docs/jve-hot-charts-integration.md)：记录榜单数据归属、服务入口和调用边界，文档已完成；未修改调用代码。
+- [x] 服务入口同步为主域名 `wiki.laybackzzz.com`、备用域名 `wiki.jve.asia`；仅更新文档，未上线。
+- [ ] 调用方迁移：JVE 管理端及只读接口上线并验收后再实施，未开始。
+- 维护：执行人每完成一份文件或迁移验收项即更新本节。文档核验和调用方迁移验收分别作为检查点；未经明确同意不提交或推送。
