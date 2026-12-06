@@ -231,7 +231,7 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
       ...process.env, NODE_ENV: 'test', PORT: String(port), OPENLIST_TOKEN: 'test',
       OPENLIST_URL: `http://127.0.0.1:${mock.address().port}`, OPENLIST_ORIGIN: '',
       FILE_LOCATION_DB_FILE: join(root, 'locator.sqlite'), WDM_HOT_DB_PATH: join(root, 'hot.sqlite'),
-      FILE_LOCATION_ACCESS_NAME: 'ExamplePerson',
+      FILE_LOCATION_ACCESS_NAME: 'ExamplePerson', FILE_LOCATION_REQUIRE_ACCESS: '1',
       PAN123_PLAYBACK_DB_FILE: join(root, 'playback.sqlite'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -271,7 +271,7 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
   assert.equal(allowed.status, 200)
   const setCookie = allowed.headers.get('set-cookie')
   assert.match(setCookie, /Path=\/api\/file-location/)
-  assert.match(setCookie, /HttpOnly; SameSite=Strict/)
+  assert.match(setCookie, /HttpOnly; Secure; SameSite=Strict/)
   cookie = setCookie.split(';')[0]
   assert.equal((await fetch(mountsUrl, { headers: { Cookie: `${cookie}0` } })).status, 401)
   assert.deepEqual(await call('/file-location/mounts'), [{ path: '/A' }, { path: '/B' }])

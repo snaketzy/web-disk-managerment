@@ -309,6 +309,7 @@ function locatorScope(storage, storages) {
 }
 
 const locatorName = process.env.FILE_LOCATION_ACCESS_NAME?.trim().toLowerCase()
+const locatorRequireAccess = isProd || process.env.FILE_LOCATION_REQUIRE_ACCESS === '1'
 const locatorCookieName = 'wdm_locator'
 const locatorCookieKey = crypto.randomBytes(32)
 const locatorSessionMs = 8 * 60 * 60 * 1000
@@ -320,7 +321,7 @@ const locatorSign = (expiry) => crypto.createHmac('sha256', locatorCookieKey).up
 
 app.use('/api/file-location', (_req, res, next) => {
   res.set('Cache-Control', 'private, no-store')
-  if (isProd && !locatorName) return fail(res, new Error('文件定位访问验证尚未配置'), 503)
+  if (locatorRequireAccess && !locatorName) return fail(res, new Error('文件定位访问验证尚未配置'), 503)
   next()
 })
 
@@ -343,7 +344,7 @@ app.post('/api/file-location/unlock', (req, res) => {
     }
     const expiry = String(now + locatorSessionMs)
     res.cookie(locatorCookieName, `${expiry}.${locatorSign(expiry).toString('hex')}`, {
-      httpOnly: true, secure: isProd, sameSite: 'strict', maxAge: locatorSessionMs, path: '/api/file-location',
+      httpOnly: true, secure: locatorRequireAccess, sameSite: 'strict', maxAge: locatorSessionMs, path: '/api/file-location',
     })
   }
   return res.json({ code: 200, data: null })
