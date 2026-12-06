@@ -28,7 +28,36 @@ import type {
   TaskKind,
 } from '../../types'
 
-export type PansouHotSource = 'pan168' | 'iqiyi' | 'tencent'
+export type PansouHotSource =
+  | 'all' | 'pan168' | 'iqiyi' | 'tencent' | 'youku' | 'bilibili' | 'maoyan' | 'baidu'
+
+export interface PansouHotEntry {
+  text: string
+  rank?: number
+  memberships?: { source: string; chartKey: string; chartName: string; stale?: boolean }[]
+}
+
+export interface PansouHotChart {
+  key?: string
+  name: string
+  category?: string | null
+  type?: string
+  titles: string[]
+  entries?: PansouHotEntry[]
+}
+
+interface PansouHotResponse {
+  code: number
+  message: string
+  data?: {
+    source: string
+    sourceKey?: PansouHotSource
+    collectedAt?: string | number
+    stale?: boolean
+    unavailableSources?: Exclude<PansouHotSource, 'all'>[]
+    charts: PansouHotChart[]
+  }
+}
 
 export interface FeralBatchJob {
   state: 'hashing' | 'ready' | 'uploading' | 'done' | 'error'
@@ -350,11 +379,12 @@ export const api = createApi({
       query: () => 'pansou/settings',
       providesTags: ['PansouSettings'],
     }),
-    getPansouHotCharts: builder.query<
-      { data: { source: string; charts: { name: string; titles: string[] }[] } },
-      PansouHotSource
-    >({
-      query: (source) => ({ url: 'pansou/hot', params: { source } }),
+    getPansouHotCharts: builder.query<PansouHotResponse, PansouHotSource>({
+      query: (source) => ({
+        url: 'pansou/hot',
+        params: { source },
+        validateStatus: (response, body) => response.ok && body?.code === 200,
+      }),
     }),
     savePansouSettings: builder.mutation<
       { code: number; message: string; data?: PansouSettings },

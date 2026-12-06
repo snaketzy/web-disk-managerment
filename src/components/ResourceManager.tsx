@@ -18,6 +18,8 @@ import {
   useCheckPan123ExistsMutation,
   useUpdatePansouResourceMutation,
   useUpdatePansouSubscriptionMutation,
+  type PansouHotChart,
+  type PansouHotEntry,
   type PansouHotSource,
 } from '../features/fs/api'
 import { usePrompt } from '../ui/PromptDialog'
@@ -134,20 +136,46 @@ function CloudPicker({ cloudTypes, value, onChange }: CloudPickerProps) {
   )
 }
 
+const RESOURCE_TABS = [
+  ['pansou', 'pansou'],
+  ['pan168', 'pan168'],
+  ['hot', '热搜资源'],
+] as const
+
 const PANSOU_TABS = [
   ['search', '搜索资源'],
   ['subscriptions', '我的订阅'],
   ['resources', '资源索引'],
-  ['hot', '热搜资源'],
 ] as const
 
+type ResourceTab = typeof RESOURCE_TABS[number][0]
 type PansouView = typeof PANSOU_TABS[number][0]
 
 const HOT_CHART_TABS = [
+  ['all', '总榜'],
   ['pan168', '绿洲9号'],
   ['iqiyi', '爱奇艺'],
   ['tencent', '腾讯视频'],
+  ['youku', '优酷'],
+  ['bilibili', '哔哩哔哩'],
+  ['maoyan', '猫眼'],
+  ['baidu', '百度'],
+] as const satisfies readonly (readonly [PansouHotSource, string])[]
+
+const HOT_TOTAL_GROUPS = [
+  ['movie', '电影榜'],
+  ['tv', '电视榜'],
+  ['variety', '综艺榜'],
+  ['anime', '动漫榜'],
+  ['documentary', '纪录片榜'],
+  ['children', '少儿榜'],
 ] as const
+
+const MAX_SEARCH_KEYWORDS = 20
+
+function hotSourceLabel(source: string): string {
+  return HOT_CHART_TABS.find(([key]) => key === source)?.[1] ?? source
+}
 
 /** 触发「转存到123」的资源信息 */
 interface TransferTarget {
@@ -157,13 +185,17 @@ interface TransferTarget {
 }
 
 export default function ResourceManager() {
-  const [provider, setProvider] = useState<'pansou' | 'pan168'>('pansou')
+  const [provider, setProvider] = useState<ResourceTab>('pansou')
+  const [view, setView] = useState<PansouView>('search')
+  const [hotKeywords, setHotKeywords] = useState<string[] | null>(null)
+  const [hotSearchId, setHotSearchId] = useState(0)
+  const [hotSource, setHotSource] = useState<PansouHotSource>('all')
 
   return (
     <div className="pansou-view">
       <div className="pansou-toolbar">
-        <div className="pansou-tabs" role="group" aria-label="资源搜索来源">
-          {(['pansou', 'pan168'] as const).map((name) => (
+        <div className="pansou-tabs" role="group" aria-label="资源管理栏目">
+          {RESOURCE_TABS.map(([name, label]) => (
             <button
               type="button"
               key={name}
@@ -171,23 +203,49 @@ export default function ResourceManager() {
               className={`pansou-tab${provider === name ? ' pansou-tab-active' : ''}`}
               onClick={() => setProvider(name)}
             >
-              {name}
+              {label}
             </button>
           ))}
         </div>
       </div>
-      <PansouManager hidden={provider !== 'pansou'} />
+      <PansouManager
+        hidden={provider !== 'pansou'}
+        view={view}
+        onViewChange={(next) => { setHotKeywords(null); setView(next) }}
+        hotKeywords={hotKeywords}
+        hotSearchId={hotSearchId}
+      />
       <div className="resource-provider-panel" hidden={provider !== 'pan168'}>
         <Pan168Search />
       </div>
+      {provider === 'hot' && (
+        <div className="resource-provider-panel">
+          <div className="pansou-body">
+            <HotChartsView
+              source={hotSource}
+              onSourceChange={setHotSource}
+              onSearch={(titles) => {
+                if (!titles.length) return
+                setHotKeywords(titles)
+                setHotSearchId((id) => id + 1)
+                setView('search')
+                setProvider('pansou')
+              }}
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
 
-function PansouManager({ hidden }: { hidden: boolean }) {
-  const [view, setView] = useState<PansouView>('search')
-  const [hotKeywords, setHotKeywords] = useState<string[] | null>(null)
-  const [hotSource, setHotSource] = useState<PansouHotSource>('pan168')
+function PansouManager({ hidden, view, onViewChange, hotKeywords, hotSearchId }: {
+  hidden: boolean
+  view: PansouView
+  onViewChange: (view: PansouView) => void
+  hotKeywords: string[] | null
+  hotSearchId: number
+}) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [subFormOpen, setSubFormOpen] = useState(false)
   const [transferTarget, setTransferTarget] = useState<TransferTarget | null>(null)
@@ -210,7 +268,7 @@ function PansouManager({ hidden }: { hidden: boolean }) {
               type="button"
               aria-pressed={view === v}
               className={`pansou-tab${view === v ? ' pansou-tab-active' : ''}`}
-              onClick={() => { setHotKeywords(null); setView(v) }}
+              onClick={() => onViewChange(v)}
             >
               {label}
             </button>
@@ -230,6 +288,7 @@ function PansouManager({ hidden }: { hidden: boolean }) {
       <div className="pansou-body">
         {view === 'search' && (
           <SearchView
+            key={hotSearchId}
             initialKeywords={hotKeywords}
             cloudTypes={cloudTypes}
             sources={sources}
@@ -247,13 +306,6 @@ function PansouManager({ hidden }: { hidden: boolean }) {
           />
         )}
         {view === 'resources' && <ResourcesView cloudTypes={cloudTypes} onTransfer123={openTransfer} />}
-        {view === 'hot' && (
-          <HotChartsView
-            source={hotSource}
-            onSourceChange={setHotSource}
-            onSearch={(titles) => { setHotKeywords(titles); setView('search') }}
-          />
-        )}
       </div>
       {settingsOpen && <SettingsDialog initial={settings} onClose={() => setSettingsOpen(false)} />}
       {transferTarget && <Transfer123Dialog item={transferTarget} onClose={() => setTransferTarget(null)} />}
@@ -266,8 +318,36 @@ function HotChartsView({ source, onSourceChange, onSearch }: {
   onSourceChange: (source: PansouHotSource) => void
   onSearch: (titles: string[]) => void
 }) {
+  const [selectedEntries, setSelectedEntries] = useState<Map<string, string>>(() => new Map())
   const chartsQ = useGetPansouHotChartsQuery(source, { refetchOnMountOrArgChange: 600 })
   const data = chartsQ.currentData?.data
+  const isTotal = source === 'all'
+  const unavailableSources = isTotal
+    ? HOT_CHART_TABS.filter(([key]) => key !== 'all' && data?.unavailableSources?.includes(key)).map(([key]) => key)
+    : []
+  const charts: PansouHotChart[] = !data ? [] : isTotal
+    ? HOT_TOTAL_GROUPS.map(([key, name]) => ({
+      titles: [],
+      ...data.charts.find((chart) => chart.key === key || chart.name === name),
+      key,
+      name,
+    }))
+    : data.charts
+  const collectedAt = typeof data?.collectedAt === 'number'
+    ? fmtEpoch(data.collectedAt)
+    : fmtTime(data?.collectedAt)
+  const keywords = new Set(selectedEntries.values())
+  const atLimit = keywords.size >= MAX_SEARCH_KEYWORDS
+
+  function toggleEntry(id: string, keyword: string) {
+    setSelectedEntries((current) => {
+      const next = new Map(current)
+      if (next.delete(id)) return next
+      const currentKeywords = new Set(next.values())
+      if (currentKeywords.size >= MAX_SEARCH_KEYWORDS && !currentKeywords.has(keyword)) return current
+      return next.set(id, keyword)
+    })
+  }
 
   return (
     <div className="pansou-section">
@@ -279,14 +359,23 @@ function HotChartsView({ source, onSourceChange, onSearch }: {
               key={key}
               type="button"
               aria-pressed={source === key}
-              onClick={() => onSourceChange(key)}
+              onClick={() => {
+                if (key === source) return
+                setSelectedEntries(new Map())
+                onSourceChange(key)
+              }}
             >
               {label}
+              {key !== 'all' && unavailableSources.includes(key) && (
+                <span className="hot-stale">（暂无快照）</span>
+              )}
             </button>
           ))}
         </div>
       </div>
-      {chartsQ.isFetching && !data && <div className="pansou-empty" role="status">正在加载影视热榜…</div>}
+      {(chartsQ.isLoading || chartsQ.isFetching) && !data && (
+        <div className="pansou-empty" role="status">正在加载影视热榜…</div>
+      )}
       {chartsQ.isError && (
         <div className="pansou-notice" role="alert">
           {extractError(chartsQ.error)}
@@ -297,36 +386,94 @@ function HotChartsView({ source, onSourceChange, onSearch }: {
       )}
       {data && (
         <>
-          <div className="pansou-hint">榜单来源：{data.source}。点击片名，在 PanSou 搜索网盘资源。</div>
-          {data.charts.map(({ name, titles }) => (
-            <section className="pansou-list" key={name} aria-label={name}>
-              <div className="pansou-list-head">
-                <div className="pansou-row">
-                  <span>{name}</span>
-                  <button
-                    type="button"
-                    className="link-btn"
-                    aria-label={`搜索${name}全部热词`}
-                    onClick={() => onSearch(titles)}
-                  >
-                    搜索
-                  </button>
-                </div>
-              </div>
-              <div className="pansou-card">
-                <div className="pansou-chips">
-                  {titles.map((title, index) => (
-                    <button type="button" className="chip" key={title} onClick={() => onSearch([title])}>
-                      {index + 1}. {title}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </section>
+          <div className="pansou-hint hot-chart-meta">
+            <span>榜单来源：{hotSourceLabel(source)}</span>
+            {!isTotal && <span>采集时间：{collectedAt}</span>}
+            {data.stale && (
+              <span className="hot-stale">
+                {isTotal ? '总榜包含已过期的来源快照' : '榜单已过期，当前显示缓存数据'}
+              </span>
+            )}
+            <div className="hot-search-actions">
+              <span role="status">已选关键词 {keywords.size} / {MAX_SEARCH_KEYWORDS}</span>
+              <button
+                type="button"
+                className="btn btn-primary hot-search-all"
+                disabled={!keywords.size}
+                onClick={() => onSearch([...keywords])}
+              >
+                搜索
+              </button>
+            </div>
+          </div>
+          {unavailableSources.length > 0 && (
+            <div className="pansou-notice" role="status">
+              以下来源暂无可用快照，未纳入总榜：{unavailableSources.map(hotSourceLabel).join('、')}
+            </div>
+          )}
+          {charts.length === 0 && <div className="pansou-empty">暂无榜单</div>}
+          {charts.map((chart) => (
+            <HotChart
+              key={chart.key ?? chart.name}
+              chart={chart}
+              isTotal={isTotal}
+              selectedEntries={selectedEntries}
+              canSelect={(keyword) => !atLimit || keywords.has(keyword)}
+              onToggle={toggleEntry}
+            />
           ))}
         </>
       )}
     </div>
+  )
+}
+
+function HotChart({ chart, isTotal, selectedEntries, canSelect, onToggle }: {
+  chart: PansouHotChart
+  isTotal: boolean
+  selectedEntries: ReadonlyMap<string, string>
+  canSelect: (keyword: string) => boolean
+  onToggle: (id: string, keyword: string) => void
+}) {
+  const entries: PansouHotEntry[] = chart.entries ?? chart.titles.map((text) => ({ text }))
+  const visibleEntries = entries.filter(({ text }) => text.trim())
+  return (
+    <section className="pansou-list" aria-label={chart.name}>
+      <div className="pansou-list-head">
+        <h3 className="hot-chart-title">{chart.name}</h3>
+      </div>
+      {visibleEntries.length ? (
+        <ul className={`pansou-card hot-chart-entries${isTotal ? ' hot-chart-total' : ''}`}>
+          {visibleEntries.map(({ text, rank, memberships }, index) => {
+            const keyword = text.trim()
+            const id = JSON.stringify([chart.key ?? chart.name, rank ?? index, keyword])
+            const checked = selectedEntries.has(id)
+            return (
+              <li key={id} className="hot-chart-entry">
+                <label className={`chip hot-chart-choice${checked ? ' chip-active' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={!checked && !canSelect(keyword)}
+                    onChange={() => onToggle(id, keyword)}
+                  />
+                  <span>{!isTotal && rank != null ? `${rank}. ` : ''}{text}</span>
+                </label>
+                {isTotal && !!memberships?.length && (
+                  <ul className="hot-memberships" aria-label="入选来源榜单">
+                    {memberships.map(({ source, chartKey, chartName, stale }) => (
+                      <li key={`${source}:${chartKey}`} className={stale ? 'hot-stale' : undefined}>
+                        {hotSourceLabel(source)} · {chartName}{stale && '（已过期）'}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      ) : <div className="pansou-empty">暂无热词</div>}
+    </section>
   )
 }
 
@@ -394,8 +541,8 @@ function SearchView({ initialKeywords, cloudTypes, sources, configured, onOpenSe
       setMsg('请输入搜索关键词')
       return
     }
-    if (queries.length > 20) {
-      setMsg('每次最多搜索 20 个关键词')
+    if (queries.length > MAX_SEARCH_KEYWORDS) {
+      setMsg(`每次最多搜索 ${MAX_SEARCH_KEYWORDS} 个关键词`)
       return
     }
     const pending = new Set<() => void>()

@@ -12,8 +12,9 @@ import { spawn } from 'node:child_process'
 import { Duplex } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { getPan168HotCharts, searchPan168 } from './pan168.mjs'
-import { getIqiyiHotCharts, getTencentHotCharts } from './hot-charts.mjs'
+import { searchPan168 } from './pan168.mjs'
+import { createHotChartStore } from './hot-chart-store.mjs'
+import { hotChartHandler, startHotChartScheduler } from './hot-chart-service.mjs'
 import { scanFeralBatch, uploadFeralBatch, validBatchName } from './feral-pan123-batch.mjs'
 import { createPlaybackCache, probeVideoDurationOnEmby } from './pan123-playback-cache.mjs'
 
@@ -2610,21 +2611,22 @@ async function pansouRunLocked(id) {
 
 // ---- PanSou 路由 ----
 
-const PANSOU_HOT_SOURCES = new Map([
-  ['pan168', getPan168HotCharts],
-  ['iqiyi', getIqiyiHotCharts],
-  ['tencent', getTencentHotCharts],
-])
+let hotChartStore
+const getHotChartStore = () => (hotChartStore ??= createHotChartStore({
+  filename: process.env.WDM_HOT_DB_PATH || path.join(ROOT, 'data', `hot-charts-${NODE_ENV}.sqlite`),
+  onError: (source, reason) => console.warn(`[hot-charts] ${source}: ${reason}`),
+}))
+const readHotCharts = (source) => {
+  if (!hotChartStore) throw new Error('Hot chart SQLite is not initialized')
+  return hotChartStore.get(source)
+}
 
-app.get('/api/pansou/hot', async (req, res) => {
-  const loadCharts = PANSOU_HOT_SOURCES.get(req.query.source ?? 'pan168')
-  if (!loadCharts) return fail(res, new Error('不支持的影视榜单来源'), 400)
-  try {
-    res.json({ code: 200, message: 'success', data: await loadCharts() })
-  } catch (error) {
-    fail(res, error)
-  }
-})
+app.get('/api/pansou/hot', hotChartHandler({ get: readHotCharts, defaultSource: 'pan168' }))
+app.get('/api/v1/hot-charts', hotChartHandler({
+  get: readHotCharts,
+  defaultSource: 'all',
+  token: process.env.WDM_HOT_API_TOKEN ?? '',
+}))
 
 app.get('/api/pansou/settings', (_req, res) => {
   const { settings } = loadPansouConfig()
@@ -3264,4 +3266,17 @@ if (fs.existsSync(distDir)) {
 app.listen(PORT, () => {
   console.log(`[web-disk-managerment] server on http://127.0.0.1:${PORT}`)
   console.log(`[web-disk-managerment] env=${NODE_ENV} OpenList -> ${OPENLIST_URL} (token: ${TOKEN ? 'set' : 'empty'})${OPENLIST_ORIGIN ? ` | 直连源站 ${OPENLIST_ORIGIN}${OPENLIST_HOST ? ` (Host: ${OPENLIST_HOST})` : ''}` : ''}`)
+  try {
+    getHotChartStore()
+  } catch (error) {
+    console.warn('[hot-charts] SQLite initialization failed:', error?.code || error?.name)
+  }
+  startHotChartScheduler({
+    enabled: NODE_ENV !== 'test' && process.env.WDM_HOT_COLLECT_ENABLED !== '0',
+    collect: async () => {
+      const { hotChartSources } = await import('./hot-chart-sources.mjs')
+      await getHotChartStore().collectDue(hotChartSources)
+    },
+    onError: (error) => console.warn('[hot-charts] scheduler failed:', error?.code || error?.name),
+  })
 })

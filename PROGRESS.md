@@ -1504,9 +1504,20 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - [x] 生产模拟写入回归、真实 123 源只读生成 fileID、公网首页及现有签名地址 302 均通过。未向生产媒体库写入测试文件。
 - 维护：执行人每完成一份文件或验收步骤即更新本节。隔离制品验证、生产验收为检查点；未经明确同意不提交或推送。
 
-## JVE 热搜榜跨项目调用规则
+## WDM 热搜榜入库与跨项目查询
 
-- [x] [热搜榜跨项目调用规则](docs/jve-hot-charts-integration.md)：记录榜单数据归属、服务入口和调用边界，文档已完成；未修改调用代码。
-- [x] 服务入口同步为主域名 `wiki.laybackzzz.com`、备用域名 `wiki.jve.asia`；仅更新文档，未上线。
-- [ ] 调用方迁移：JVE 管理端及只读接口上线并验收后再实施，未开始。
-- 维护：执行人每完成一份文件或迁移验收项即更新本节。文档核验和调用方迁移验收分别作为检查点；未经明确同意不提交或推送。
+- [x] [热搜榜跨项目调用规则](docs/jve-hot-charts-integration.md) 已按用户裁决更新：WDM 每日采集绿洲 9 号、爱奇艺、腾讯视频并入库，WDM 页面、JVE 及其他项目仅通过 WDM 的 API 查询。替代原 JVE 提供数据的方案。
+- [x] 已登记用户选定的新增范围（见上述文档「来源范围」）：芒果 TV、优酷、B站番剧、PanHub、猫眼全网热度榜、百度热搜电视剧榜，共九个来源。
+- [x] 已登记「总榜」约定（见上述文档对应节）：置于来源榜之前，分电影、电视、综艺、动漫、纪录片、少儿六类；按作品去重并展示所有入选榜单，无总榜排名。
+- [x] `server/hot-chart-store.mjs`、`server/hot-chart-store.test.mjs`：SQLite 本地验证完成，每源保留 30 份成功快照，采集失败保留上一份有效数据。
+- [x] `server/hot-chart-service.mjs`、`server/index.mjs`：每日北京时间 04:00 与启动补采已实现并通过本地自动化测试；生产未启用。
+- [ ] 新增来源采集及生产验收：`server/hot-chart-sources.mjs` 与 `server/hot-chart-sources.test.mjs` 本地完成。九源实采入库后关闭、重开 SQLite 验证：原三源、B站番剧、猫眼、百度和优酷可读；优酷仅频道第 2–5 名；芒果旧样本拒收；PanHub 缺实例。生产节点验收未开始。
+- [x] `server/index.mjs` 两条只读路由本地验证完成；新接口使用专用 Bearer 凭证，实测验证 401、400、503、六类总榜与原榜名次。
+- [ ] 总榜聚合、API、WDM 页面及验收：`src/features/fs/api.ts`、`src/components/ResourceManager.tsx`、`src/styles.css` 已完成；隔离浏览器已验证置顶、同作品合并两榜、原榜名次；真实数据验证六类分组和绿洲9号、爱奇艺的跨来源合并。生产验收未开始。
+- [x] `docs/jve-hot-charts-integration.md` 已登记路由、查询参数、鉴权和调度约定；页面 API 沿用现有访问边界，专用令牌仅保护版本化入口；实现验证后再核对细节。
+- [x] [WDM 热搜榜 API v1](docs/wdm-hot-charts-api.md) 已作为项目资产归档，记录七源、鉴权、返回字段、错误码、时效语义和服务端调用示例。本次检查点为文档与本地已验证实现提交，不包含生产部署。
+- [ ] WDM/JVE 接入验收：未开始。
+- [x] `server/hot-chart-sources.mjs`、`server/hot-chart-sources.test.mjs` 已补绿洲9号同源作品详情年份核验，真实数据本轮合并 6 部跨来源作品。`node --test server/*.test.mjs` 共 30 项通过，`npm run build` 和 `git diff --check` 通过。
+- [x] `src/components/ResourceManager.tsx`：「热搜资源」已提级至与 `pansou`、`pan168` 同级；本地浏览器验证新标签进入总榜，点击榜单片名切回 PanSou 并发起搜索。构建通过，未部署。
+- [x] 移除芒果 TV、PanHub（保留七源，不删除历史 SQLite 数据）：采集器、存储来源清单、两组测试、前端类型与页面、接口约定均已同步。本地后端已重启，实测总榜返回六类、停用来源返回 `400`、浏览器仅显示七个来源；28 项后端测试、前端构建和差异检查通过。未部署生产。
+- 维护：执行人从每个步骤开始时登记进行中，逐文件记录路径及状态，完成一份即更新。检查点为文档核验、本地实现验收、生产接口验收；未经明确同意不提交或推送。
