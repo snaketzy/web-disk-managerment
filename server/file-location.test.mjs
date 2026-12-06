@@ -231,16 +231,21 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
       ...process.env, NODE_ENV: 'test', PORT: String(port), OPENLIST_TOKEN: 'test',
       OPENLIST_URL: `http://127.0.0.1:${mock.address().port}`, OPENLIST_ORIGIN: '',
       FILE_LOCATION_DB_FILE: join(root, 'locator.sqlite'), WDM_HOT_DB_PATH: join(root, 'hot.sqlite'),
+      FILE_LOCATION_ACCESS_NAME: 'ExamplePerson',
       PAN123_PLAYBACK_DB_FILE: join(root, 'playback.sqlite'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   t.after(() => server.kill())
   const base = `http://127.0.0.1:${port}/api`
+  let cookie
+  const jsonPost = (body) => ({
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })
   async function call(path, body) {
-    const response = await fetch(base + path, body && {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    })
+    const init = body ? jsonPost(body) : { headers: {} }
+    if (cookie) init.headers.Cookie = cookie
+    const response = await fetch(base + path, init)
     const json = await response.json()
     assert.equal(json.code, 200, json.message)
     return json.data
@@ -254,6 +259,21 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
     throw new Error('Timed out waiting for expected state')
   }
   await until(() => fetch(`${base}/config`).catch(() => null), (response) => response?.ok)
+  const mountsUrl = `${base}/file-location/mounts`
+  const unlockUrl = `${base}/file-location/unlock`
+  const denied = await fetch(mountsUrl)
+  assert.equal(denied.status, 401)
+  assert.match(denied.headers.get('cache-control'), /no-store/)
+  assert.equal((await fetch(`${base}/file-location?mount=%2FA`)).status, 401)
+  assert.equal((await fetch(`${base}/file-location`, jsonPost({ mount: '/A', action: 'initialize' }))).status, 401)
+  assert.equal((await fetch(unlockUrl, jsonPost({ name: 'wrong' }))).status, 401)
+  const allowed = await fetch(unlockUrl, jsonPost({ name: ' exampleperson ' }))
+  assert.equal(allowed.status, 200)
+  const setCookie = allowed.headers.get('set-cookie')
+  assert.match(setCookie, /Path=\/api\/file-location/)
+  assert.match(setCookie, /HttpOnly; SameSite=Strict/)
+  cookie = setCookie.split(';')[0]
+  assert.equal((await fetch(mountsUrl, { headers: { Cookie: `${cookie}0` } })).status, 401)
   assert.deepEqual(await call('/file-location/mounts'), [{ path: '/A' }, { path: '/B' }])
   const query = (mount, q = 'film') => call(`/file-location?${new URLSearchParams({ mount, q })}`)
   for (const mount of ['/A', '/B']) {
@@ -264,7 +284,7 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
   const leaf = await call('/file-location?mount=%2FA&mode=leaf')
   assert.deepEqual(files(leaf), ['/A/empty'])
   assert.equal(leaf.total, 1)
-  assert.equal((await fetch(`${base}/file-location?mount=%2FA&mode=invalid`)).status, 400)
+  assert.equal((await fetch(`${base}/file-location?mount=%2FA&mode=invalid`, { headers: { Cookie: cookie } })).status, 400)
   const initialReads = reads.length
   async function transfer(mode, name) {
     const { jobId } = await call('/fs/transfer', { mode, src_dir: '/A', dst_dir: '/B', names: [name] })
@@ -302,4 +322,9 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
   assert.equal(failed.progress, null)
   assert.equal(failed.updatedAt, updatedAt)
   assert.deepEqual(files(failed), ['/A/empty/renamed'])
+  for (let attempt = 0; attempt < 4; attempt++) {
+    assert.equal((await fetch(unlockUrl, jsonPost({ name: 'wrong' }))).status, 401)
+  }
+  assert.equal((await fetch(unlockUrl, jsonPost({ name: 'wrong' }))).status, 429)
+  assert.ok(await fetch(mountsUrl, { headers: { Cookie: cookie } }).then((response) => response.ok))
 })

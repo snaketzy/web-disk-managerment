@@ -308,6 +308,57 @@ function locatorScope(storage, storages) {
   }
 }
 
+const locatorName = process.env.FILE_LOCATION_ACCESS_NAME?.trim().toLowerCase()
+const locatorCookieName = 'wdm_locator'
+const locatorCookieKey = crypto.randomBytes(32)
+const locatorSessionMs = 8 * 60 * 60 * 1000
+const locatorAttemptWindowMs = 60 * 1000
+let locatorAttempts = 0
+let locatorAttemptWindowEnds = 0
+const locatorHash = (value) => crypto.createHash('sha256').update(value).digest()
+const locatorSign = (expiry) => crypto.createHmac('sha256', locatorCookieKey).update(expiry).digest()
+
+app.use('/api/file-location', (_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store')
+  if (isProd && !locatorName) return fail(res, new Error('文件定位访问验证尚未配置'), 503)
+  next()
+})
+
+app.post('/api/file-location/unlock', (req, res) => {
+  if (locatorName) {
+    const now = Date.now()
+    if (now >= locatorAttemptWindowEnds) {
+      locatorAttempts = 0
+      locatorAttemptWindowEnds = now + locatorAttemptWindowMs
+    }
+    if (locatorAttempts >= 5) {
+      res.set('Retry-After', String(Math.ceil((locatorAttemptWindowEnds - now) / 1000)))
+      return fail(res, new Error('尝试次数过多，请稍后再试'), 429)
+    }
+    const input = typeof req.body?.name === 'string' && req.body.name.length <= 64
+      ? req.body.name.trim().toLowerCase() : ''
+    if (!crypto.timingSafeEqual(locatorHash(input), locatorHash(locatorName))) {
+      locatorAttempts++
+      return fail(res, new Error('First name 不正确'), 401)
+    }
+    const expiry = String(now + locatorSessionMs)
+    res.cookie(locatorCookieName, `${expiry}.${locatorSign(expiry).toString('hex')}`, {
+      httpOnly: true, secure: isProd, sameSite: 'strict', maxAge: locatorSessionMs, path: '/api/file-location',
+    })
+  }
+  return res.json({ code: 200, data: null })
+})
+
+app.use('/api/file-location', (req, res, next) => {
+  if (!locatorName) return next()
+  const cookie = req.headers.cookie?.split(';').map((value) => value.trim())
+    .find((value) => value.startsWith(`${locatorCookieName}=`))?.slice(locatorCookieName.length + 1)
+  const match = cookie?.match(/^(\d{13})\.([a-f0-9]{64})$/)
+  if (match && Number(match[1]) > Date.now() &&
+    crypto.timingSafeEqual(locatorSign(match[1]), Buffer.from(match[2], 'hex'))) return next()
+  return fail(res, new Error('请先验证 First name'), 401)
+})
+
 app.get('/api/file-location/mounts', async (_req, res) => {
   try {
     const storages = await locatorStorages()
@@ -330,7 +381,7 @@ app.get('/api/file-location', async (req, res) => {
   try {
     const scope = await getLocatorScope(mount)
     if (!scope) return fail(res, new Error('请选择有效的 123 网盘挂载'), 400)
-    res.set('Cache-Control', 'no-store').json({ code: 200, data: locator.search(scope.id, q, page, mode) })
+    res.json({ code: 200, data: locator.search(scope.id, q, page, mode) })
   } catch (e) { fail(res, e) }
 })
 

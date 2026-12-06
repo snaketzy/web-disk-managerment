@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
 
 interface IndexStatus {
   updatedAt: string | null
@@ -14,10 +15,12 @@ interface SearchPage extends IndexStatus {
 }
 
 type IndexMode = 'leaf' | 'all'
+class AccessRequired extends Error {}
 
 async function request<T>(path = '', init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/file-location${path}`, init)
   const body = await response.json()
+  if (response.status === 401) throw new AccessRequired(body.message || '请验证 First name')
   if (!response.ok || body.code !== 200) throw new Error(body.message || `请求失败（HTTP ${response.status}）`)
   return body.data
 }
@@ -42,17 +45,30 @@ export default function FileLocation() {
   const [mounts, setMounts] = useState<{ path: string }[]>()
   const [mount, setMount] = useState('')
   const [error, setError] = useState('')
+  const [locked, setLocked] = useState(false)
+  const onLocked = useCallback(() => {
+    setMounts(undefined)
+    setMount('')
+    setLocked(true)
+  }, [])
 
   useEffect(() => {
+    if (locked) return
     const controller = new AbortController()
     request<{ path: string }[]>('/mounts', { signal: controller.signal })
       .then((data) => {
         setMounts(data)
         setMount(data[0]?.path ?? '')
       })
-      .catch((e) => { if (!controller.signal.aborted) setError(e.message) })
+      .catch((e) => {
+        if (controller.signal.aborted) return
+        if (e instanceof AccessRequired) onLocked()
+        else setError(e.message)
+      })
     return () => controller.abort()
-  }, [])
+  }, [locked, onLocked])
+
+  if (locked) return <AccessPrompt onUnlock={() => { setError(''); setLocked(false) }} />
 
   return (
     <LocationPanel
@@ -61,15 +77,70 @@ export default function FileLocation() {
       mounts={mounts}
       onSelect={setMount}
       mountError={error}
+      onLocked={onLocked}
     />
   )
 }
 
-function LocationPanel({ mount, mounts, onSelect, mountError }: {
+function AccessPrompt({ onUnlock }: { onUnlock: () => void }) {
+  const [open, setOpen] = useState(true)
+  const [name, setName] = useState('')
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState(false)
+
+  async function unlock(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (pending || !name.trim()) return
+    setPending(true)
+    setError('')
+    try {
+      await request('/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      })
+      onUnlock()
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setName('')
+      setPending(false)
+    }
+  }
+
+  return (
+    <section className="panel panel-active file-location" aria-label="文件定位">
+      <div className="list-hint">
+        <button className="ico" onClick={() => { setError(''); setOpen(true) }}>验证 First name</button>
+      </div>
+      {open && (
+        <div className="modal-overlay">
+          <form className="modal" role="dialog" aria-modal="true" aria-labelledby="file-location-access-title" onSubmit={unlock}>
+            <div className="modal-title" id="file-location-access-title">文件定位访问验证</div>
+            <label className="modal-label" htmlFor="file-location-name">First name</label>
+            <input id="file-location-name" className="modal-input" type="password" autoComplete="off"
+              autoFocus value={name} maxLength={64} disabled={pending} required
+              onChange={(event) => setName(event.target.value)}
+              onKeyDown={(event) => { if (event.key === 'Escape' && !pending) { setName(''); setOpen(false) } }}
+            />
+            {error && <div className="modal-message file-location-error" role="alert">{error}</div>}
+            <div className="modal-actions">
+              <button type="button" className="btn" disabled={pending} onClick={() => { setName(''); setOpen(false) }}>取消</button>
+              <button type="submit" className="btn btn-primary" disabled={pending || !name.trim()}>验证</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
   mount: string
   mounts?: { path: string }[]
   onSelect: (mount: string) => void
   mountError: string
+  onLocked: () => void
 }) {
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<IndexMode>('leaf')
@@ -95,7 +166,9 @@ function LocationPanel({ mount, mounts, onSelect, mountError }: {
         setResult(data)
         setReadError('')
       } catch (e) {
-        if (!controller.signal.aborted) setReadError((e as Error).message)
+        if (controller.signal.aborted) return
+        if (e instanceof AccessRequired) onLocked()
+        else setReadError((e as Error).message)
       } finally {
         if (!controller.signal.aborted) {
           setPendingQuery(false)
@@ -108,7 +181,7 @@ function LocationPanel({ mount, mounts, onSelect, mountError }: {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [mount, query, page, revision, mode])
+  }, [mount, query, page, revision, mode, onLocked])
 
   async function refresh(action: 'initialize' | 'update') {
     setSubmitting(true)
@@ -122,7 +195,8 @@ function LocationPanel({ mount, mounts, onSelect, mountError }: {
       setResult((previous) => previous && { ...previous, ...status })
       setRevision((current) => current + 1)
     } catch (e) {
-      setWriteError((e as Error).message)
+      if (e instanceof AccessRequired) onLocked()
+      else setWriteError((e as Error).message)
     } finally {
       setSubmitting(false)
     }
