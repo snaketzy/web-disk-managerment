@@ -1314,7 +1314,7 @@ export default function Panel({ side }: { side: Side }) {
               onMouseDown={(e) => handleRowMouseDown(e, item)}
               onDoubleClick={() => openItem(item)}
             >
-              <span className="col-name">
+              <span className="col-name" title={item.name}>
                 <span className="file-icon" data-kind={item.is_dir ? 'dir' : 'file'} />
                 <span className="file-name">{item.name}</span>
               </span>
