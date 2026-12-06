@@ -74,3 +74,4 @@
 - [docs/emby-strm-123-direct-link.md](docs/emby-strm-123-direct-link.md)：Emby + strm + 123 云盘直链 + COS 集成方案（讨论结论归档）。涵盖 strm 本质、链路可行性、直链安全防护与流量代价、接口间接层模式、IP 白名单纠正、与 `server/index.mjs` 现有能力的衔接及待办。
 - [docs/emby-knowledge-base.md](docs/emby-knowledge-base.md)：跨仓库 Emby 知识库（§0 来源索引～§15 参考来源）。汇总 web-disk-managerment / batch-upload-HLS-to-R2 / pt-download / vidday 各项目中与 Emby 相关的文档与配置（用户指定排除 `ai-emby`）。涵盖 strm 基础规则、Emby 两种播放模式、123 直链硬约束与 URL 鉴权签名、IP 白名单纠正、核心权衡、泄露途径、签名更新与重扫、COS 桶权限取舍、接口间接层、本项目代码衔接、跨项目素材、阿里云 Emby 部署实况（含封面本地化落盘路径与图片上传接口）及待办。
 - [docs/strm-123直链-COS-方案评估.md](docs/strm-123直链-COS-方案评估.md)：Emby STRM × 123 直链 × COS 方案评估。涵盖 STRM 与直链基本规则、目标方案、技术链路可行性、硬性前提、直链过期风险、安全分析（STRM/直链泄露途径）、建议落地形态与待确认项。
+- [docs/文件定位-索引方案.md](docs/文件定位-索引方案.md)：123 云盘「文件定位」索引方案（供其它任务读取）。涵盖目标与边界、SQLite 数据模型与索引域 scope id、操作语义（全量替换/按子树增量/原子发布/串行队列）、查询与 HTTP 契约（`GET/POST /api/file-location`）、复制删除移动的自动刷新触发、成本与限速、硬性约束与已知限制及环境变量。

@@ -17,6 +17,7 @@ import { createHotChartStore } from './hot-chart-store.mjs'
 import { hotChartHandler, startHotChartScheduler } from './hot-chart-service.mjs'
 import { scanFeralBatch, uploadFeralBatch, validBatchName } from './feral-pan123-batch.mjs'
 import { createPlaybackCache, probeVideoDurationOnEmby } from './pan123-playback-cache.mjs'
+import { createFileLocation } from './file-location.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -172,9 +173,10 @@ function olFetch(pathname, { freshConnection = false, ...init } = {}) {
   })
 }
 
-async function olJson(pathname, body) {
+async function olJson(pathname, body, signal) {
   const res = await olFetch(pathname, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body ?? {}),
   })
@@ -201,8 +203,8 @@ function buildQuery(query = {}) {
   return '?' + new URLSearchParams(entries.map(([k, v]) => [k, String(v)])).toString()
 }
 
-async function olGetJson(pathname, query = {}) {
-  const res = await olFetch(pathname + buildQuery(query), { headers: authHeaders() })
+async function olGetJson(pathname, query = {}, signal) {
+  const res = await olFetch(pathname + buildQuery(query), { headers: authHeaders(), signal })
   return { status: res.status, json: await parseJson(res) }
 }
 
@@ -260,6 +262,145 @@ app.get('/api/storages', async (_req, res) => {
 
 // ---- 文件系统 -------------------------------------------------------------
 
+const locator = createFileLocation({
+  filename: process.env.FILE_LOCATION_DB_FILE || path.join(
+    os.homedir(), '.local', 'state', 'web-disk-managerment', `file-location-${NODE_ENV}.sqlite`,
+  ),
+  scanConcurrency: 3,
+  readIntervalMs: 450,
+  async listDir(dir) {
+    const { json } = await olJson('/api/fs/list', {
+      path: dir, page: 1, per_page: 0, refresh: true,
+    }, AbortSignal.timeout(30000))
+    if (json.code !== 200) throw new Error(json.message || '读取 123 目录失败')
+    const rows = json.data?.content ?? []
+    if (!json.data || !Array.isArray(rows) || json.data.total > rows.length) {
+      throw new Error('123 目录列表不完整，请重试')
+    }
+    return rows
+  },
+})
+const isLocatorMount = (storage) => storage.driver === '123 Open' && !storage.disabled
+const atOrBelow = (root, value) => value === root || value.startsWith(`${root}/`)
+let locatorStorageCache
+let locatorStorageRequest
+async function locatorStorages() {
+  if (locatorStorageCache?.expires > Date.now()) return locatorStorageCache.storages
+  locatorStorageRequest ??= (async () => {
+    const { json } = await olGetJson('/api/admin/storage/list', {}, AbortSignal.timeout(15000))
+    if (json.code !== 200) throw new Error(json.message || '读取挂载列表失败')
+    const storages = (json.data?.content ?? [])
+      .filter((storage) => typeof storage.mount_path === 'string' && storage.mount_path.startsWith('/') && storage.mount_path !== '/')
+      .sort((a, b) => b.mount_path.length - a.mount_path.length)
+    locatorStorageCache = { expires: Date.now() + 15000, storages }
+    return storages
+  })().finally(() => { locatorStorageRequest = null })
+  return locatorStorageRequest
+}
+
+function locatorScope(storage, storages) {
+  const mount = storage.mount_path
+  return {
+    id: JSON.stringify([OPENLIST_URL, storage.id, mount, storage.addition
+      ? crypto.createHash('sha256').update(storage.addition).digest('hex') : '']),
+    mount,
+    boundaries: storages.filter((s) => s.mount_path.startsWith(`${mount}/`)).map((s) => s.mount_path),
+  }
+}
+
+app.get('/api/file-location/mounts', async (_req, res) => {
+  try {
+    const storages = await locatorStorages()
+    res.json({ code: 200, data: storages.filter(isLocatorMount).map((s) => ({ path: s.mount_path })) })
+  } catch (e) { fail(res, e) }
+})
+
+async function getLocatorScope(mount) {
+  const storages = await locatorStorages()
+  const storage = storages.find((s) => s.mount_path === mount)
+  return storage && isLocatorMount(storage) ? locatorScope(storage, storages) : null
+}
+
+app.get('/api/file-location', async (req, res) => {
+  const { mount, q = '', mode = 'all' } = req.query
+  const page = Number(req.query.page ?? 1)
+  if (typeof mount !== 'string' || typeof q !== 'string' || q.length > 255 || !['all', 'leaf'].includes(mode) || !Number.isSafeInteger(page) || page < 1 || page > 100000) {
+    return fail(res, new Error('查询参数无效'), 400)
+  }
+  try {
+    const scope = await getLocatorScope(mount)
+    if (!scope) return fail(res, new Error('请选择有效的 123 网盘挂载'), 400)
+    res.set('Cache-Control', 'no-store').json({ code: 200, data: locator.search(scope.id, q, page, mode) })
+  } catch (e) { fail(res, e) }
+})
+
+app.post('/api/file-location', async (req, res) => {
+  const { mount, action } = req.body ?? {}
+  if (typeof mount !== 'string' || !['initialize', 'update'].includes(action)) {
+    return fail(res, new Error('索引操作参数无效'), 400)
+  }
+  try {
+    const scope = await getLocatorScope(mount)
+    if (!scope) return fail(res, new Error('请选择有效的 123 网盘挂载'), 400)
+    const { updatedAt } = locator.status(scope.id)
+    if (action === 'update' && !updatedAt) return fail(res, new Error('请先初始化索引'), 409)
+    if (action === 'initialize' && updatedAt) return fail(res, new Error('索引已存在，请使用更新索引'), 409)
+    if (!locator.enqueue(scope)) return fail(res, new Error('索引正在更新，请稍候'), 409)
+    res.status(202).json({ code: 200, data: locator.status(scope.id) })
+  } catch (e) { fail(res, e) }
+})
+
+async function refreshLocatedFiles(dirs, names) {
+  if (!Array.isArray(names)) return
+  const storages = await locatorStorages()
+  const changes = new Map()
+  for (const dir of dirs) {
+    if (typeof dir !== 'string') continue
+    const storage = storages.find((s) => atOrBelow(s.mount_path, dir))
+    if (!storage || !isLocatorMount(storage)) continue
+    if (!changes.has(storage)) changes.set(storage, [])
+    for (const name of names) {
+      if (typeof name === 'string' && name && !name.includes('/') && name !== '.' && name !== '..') {
+        changes.get(storage).push(`${dir}/${name}`)
+      }
+    }
+  }
+  for (const [storage, paths] of changes) if (paths.length) locator.enqueue(locatorScope(storage, storages), paths)
+}
+
+function scheduleLocatedFiles(dirs, names) {
+  refreshLocatedFiles(dirs, names).catch((e) => console.warn('[file-location]', e.message))
+}
+
+const locatorTransfers = { copy: new Map(), move: new Map() }
+let locatorTransferTimer = null
+function armLocatorTransferCheck() {
+  if (locatorTransferTimer || !Object.values(locatorTransfers).some((watched) => watched.size)) return
+  locatorTransferTimer = setTimeout(async () => {
+    await Promise.all(Object.entries(locatorTransfers).map(async ([kind, watched]) => {
+      if (!watched.size) return
+      try {
+        const { json } = await olGetJson(`/api/task/${kind}/done`, {}, AbortSignal.timeout(15000))
+        if (json.code !== 200) throw new Error(json.message || '读取 OpenList 已完成任务失败')
+        for (const task of json.data ?? []) {
+          const change = watched.get(String(task.id))
+          if (!change || ![2, 4, 7].includes(Number(task.state))) continue
+          watched.delete(String(task.id))
+          if (--change.remaining === 0) scheduleLocatedFiles(change.dirs, change.names)
+        }
+      } catch (e) {
+        console.warn('[file-location]', e.message)
+      }
+      for (const [id, change] of watched) {
+        if (Date.now() - change.started > 24 * 60 * 60 * 1000) watched.delete(id)
+      }
+    }))
+    locatorTransferTimer = null
+    armLocatorTransferCheck()
+  }, 4000)
+  locatorTransferTimer.unref()
+}
+
 app.get('/api/fs/list', async (req, res) => {
   try {
     const { status, json } = await olJson('/api/fs/list', {
@@ -291,6 +432,18 @@ const forward = (pathname) => async (req, res) => {
     if (json?.code === 200 && pathname !== '/api/fs/mkdir') {
       invalidatePan123Playback(req.body?.path, req.body?.dir)
     }
+    if (json?.code === 200 && pathname === '/api/fs/remove') {
+      scheduleLocatedFiles([req.body?.dir], req.body?.names)
+    }
+    if (json?.code === 200 && (pathname === '/api/fs/mkdir' || pathname === '/api/fs/rename')) {
+      const target = req.body?.path
+      if (typeof target === 'string' && target.startsWith('/')) {
+        const separator = target.lastIndexOf('/')
+        const names = [target.slice(separator + 1)]
+        if (pathname === '/api/fs/rename') names.push(req.body?.name)
+        scheduleLocatedFiles([target.slice(0, separator) || '/'], names)
+      }
+    }
     res.status(status).json(json)
   } catch (e) {
     fail(res, e)
@@ -321,6 +474,15 @@ async function runFsTransfer(job, { mode, src_dir, dst_dir, names }) {
   // 两种成功形态：返回 tasks（OpenList 侧异步任务，进度见底部任务栏）；无 tasks 表示同步完成
   const tasks = json?.data?.tasks
   job.taskCount = Array.isArray(tasks) ? tasks.length : 0
+  const dirs = mode === 'move' ? [src_dir, dst_dir] : [dst_dir]
+  if (job.taskCount) {
+    const ids = new Set(tasks.filter((task) => task?.id != null).map((task) => String(task.id)))
+    const change = { dirs, names, remaining: ids.size, started: Date.now() }
+    for (const id of ids) locatorTransfers[mode].set(id, change)
+    armLocatorTransferCheck()
+  } else {
+    scheduleLocatedFiles(dirs, names)
+  }
   job.state = 'done'
   job.message = job.taskCount ? `已提交 ${job.taskCount} 项任务` : String(json?.data?.message || '完成')
 }

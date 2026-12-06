@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import EmbyManager from './components/EmbyManager'
+import FileLocation from './components/FileLocation'
 import MountManager from './components/MountManager'
 import Panel from './components/Panel'
 import ResourceManager from './components/ResourceManager'
@@ -8,7 +9,7 @@ import TaskBar from './components/TaskBar'
 import { useGetConfigQuery } from './features/fs/api'
 import { PromptProvider } from './ui/PromptDialog'
 
-type View = 'resources' | 'files' | 'mounts' | 'strm' | 'emby'
+type View = 'resources' | 'files' | 'file-location' | 'mounts' | 'strm' | 'emby'
 
 /** 底部功能条（类似 Total Commander 的功能键按钮行） */
 const FN_KEYS: { key: string; label: string }[] = [
@@ -49,6 +50,12 @@ export default function App() {
               文件管理
             </button>
             <button
+              className={`tab${view === 'file-location' ? ' tab-active' : ''}`}
+              onClick={() => setView('file-location')}
+            >
+              文件定位
+            </button>
+            <button
               className={`tab${view === 'mounts' ? ' tab-active' : ''}`}
               onClick={() => setView('mounts')}
             >
@@ -79,6 +86,8 @@ export default function App() {
               <Panel side="left" />
               <Panel side="right" />
             </>
+          ) : view === 'file-location' ? (
+            <FileLocation />
           ) : view === 'mounts' ? (
             <MountManager />
           ) : view === 'strm' ? (

@@ -332,6 +332,40 @@ body {
   text-align: center;
 }
 
+.file-location {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.file-location .row {
+  grid-template-columns: minmax(0, 1fr) 72px minmax(94px, 145px);
+}
+
+.file-location .col-time {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-location-query {
+  background: #1a1d23;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font: inherit;
+  flex: 0 1 250px;
+  min-width: 140px;
+  max-width: 100%;
+}
+
+.file-location-error {
+  color: #ffabac;
+}
+
+.file-location-pages {
+  justify-content: center;
+}
+
 .panel-footer {
   display: flex;
   align-items: center;
