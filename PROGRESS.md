@@ -67,6 +67,7 @@
   - address `menoetius.feralhosting.com:22222`，username `jerry`，password 见 `.env`。
   - `root_folder_path=/media/sdap/jerry/private/transmission/downloaded`（家目录下的电影下载目录；家目录绝对路径 `/media/sdap/jerry` 由 SSH 实测得到）。
   - 进 `/feral` 可列出 8 个电影目录。
+- 后续配置：将 `/feral` 的 SFTP 根目录切换到 `/media/sdap/jerry/private/transmission/data`，OpenList 挂载路径与存储 ID 保持不变。
 - 端到端验证（与 SSH 直算对照一致）：
   - `POST /api/sftp/md5 {"srcPath":"/feral/卡萨布兰卡…/cover.jpg"}`
   - 返回 `8efb51b83d7ed2438cd3bbc88cc26a63`，SSH `md5sum` 直算同为 `8efb51b83d7ed2438cd3bbc88cc26a63`。
@@ -256,7 +257,7 @@ OpenList 后台 → 「存储」→「添加存储」：
 | username | `jerry` |
 | password | `.env` 中的 `Password`（`KHTk8Thha0b5vA2o`） |
 | private_key | 留空（用密码登录） |
-| root_folder_path | `private/transmission/data/downloaded`（或留空用家目录） |
+| root_folder_path | `/media/sdap/jerry/private/transmission/data` |
 
 保存后根目录应出现 `/feral`，可浏览文件。随后在面板选中文件点「计算MD5」即可。
 
