@@ -9,6 +9,12 @@ const leafOf = (path) => path.slice(path.lastIndexOf('/') + 1)
 const isName = (name) => typeof name === 'string' && name && !name.includes('/') && name !== '.' && name !== '..'
 const key = (name) => name.normalize('NFKC').toLowerCase()
 const pageSize = 100
+const duplicatePageSize = 25
+const fingerprint = (item) => {
+  const md5 = item.hash_info?.md5 ?? item.hashinfo?.md5
+  return !item.is_dir && Number.isSafeInteger(item.size) && item.size >= 0 &&
+    typeof md5 === 'string' && /^[a-f0-9]{32}$/i.test(md5) ? md5.toLowerCase() : null
+}
 
 export function createFileLocation({ filename, listDir, scanConcurrency = 1, readIntervalMs = 0 }) {
   let db
@@ -41,13 +47,20 @@ export function createFileLocation({ filename, listDir, scanConcurrency = 1, rea
       CREATE TABLE IF NOT EXISTS locator_mount (mount TEXT PRIMARY KEY, updated TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS locator_entry (
         mount TEXT NOT NULL, path TEXT NOT NULL, name_key TEXT NOT NULL,
-        size INTEGER, modified TEXT NOT NULL, is_dir INTEGER NOT NULL,
+        size INTEGER, modified TEXT NOT NULL, is_dir INTEGER NOT NULL, md5 TEXT,
         PRIMARY KEY (mount, path)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS locator_dir_path ON locator_entry (mount, path) WHERE is_dir = 1;
+    `)
+    if (!db.prepare('PRAGMA table_info(locator_entry)').all().some(({ name }) => name === 'md5')) {
+      db.exec('ALTER TABLE locator_entry ADD COLUMN md5 TEXT')
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS locator_md5 ON locator_entry (mount, md5, size)
+        WHERE is_dir = 0 AND md5 IS NOT NULL;
       CREATE TEMP TABLE locator_stage (
         path TEXT PRIMARY KEY, name_key TEXT NOT NULL,
-        size INTEGER, modified TEXT NOT NULL, is_dir INTEGER NOT NULL
+        size INTEGER, modified TEXT NOT NULL, is_dir INTEGER NOT NULL, md5 TEXT
       ) WITHOUT ROWID;
     `)
     return db
@@ -63,6 +76,7 @@ export function createFileLocation({ filename, listDir, scanConcurrency = 1, rea
   }
 
   function search(mount, term, page, mode = 'all') {
+    if (mode === 'duplicates') return duplicates(mount, term, page)
     const matches = `
       e.mount = ? AND instr(e.name_key, ?) > 0
       ${mode === 'leaf' ? `AND e.is_dir = 1 AND NOT EXISTS (
@@ -91,15 +105,43 @@ export function createFileLocation({ filename, listDir, scanConcurrency = 1, rea
     return { ...status(mount), rows, total, hasMore: total > page * pageSize }
   }
 
+  function duplicates(mount, term, page) {
+    const connection = open()
+    const filter = key(term.trim())
+    const { files, fingerprinted } = connection.prepare(`
+      SELECT count(*) AS files, count(md5) AS fingerprinted
+      FROM locator_entry WHERE mount = ? AND is_dir = 0
+    `).get(mount)
+    const groups = `
+      SELECT md5, size, count(*) AS copies FROM locator_entry
+      WHERE mount = ? AND is_dir = 0 AND md5 IS NOT NULL
+      GROUP BY md5, size HAVING count(*) > 1 AND max(instr(name_key, ?)) > 0
+    `
+    const { total } = connection.prepare(`SELECT count(*) AS total FROM (${groups})`).get(mount, filter)
+    const members = connection.prepare(`
+      SELECT path, modified FROM locator_entry
+      WHERE mount = ? AND is_dir = 0 AND md5 = ? AND size = ? ORDER BY path
+    `)
+    const rows = connection.prepare(`
+      ${groups} ORDER BY copies DESC, md5, size LIMIT ? OFFSET ?
+    `).all(mount, filter, duplicatePageSize, (page - 1) * duplicatePageSize)
+      .map((group) => ({ ...group, members: members.all(mount, group.md5, group.size) }))
+    return {
+      ...status(mount), rows, total, hasMore: total > page * duplicatePageSize,
+      coverage: { files, fingerprinted, unknown: files - fingerprinted },
+    }
+  }
+
   async function refresh(scope, paths, progress) {
     const { id, mount, boundaries } = scope
     const connection = open()
     connection.exec('DELETE FROM locator_stage')
-    const insert = connection.prepare('INSERT INTO locator_stage VALUES (?, ?, ?, ?, ?)')
+    const insert = connection.prepare('INSERT INTO locator_stage VALUES (?, ?, ?, ?, ?, ?)')
     const dirs = new Map()
     const excluded = (path) => boundaries.some((boundary) => within(boundary, path))
     const stage = (path, item) => {
-      insert.run(path, key(item.name), item.is_dir ? null : item.size ?? null, item.modified || '', item.is_dir ? 1 : 0)
+      insert.run(path, key(item.name), item.is_dir ? null : item.size ?? null, item.modified || '',
+        item.is_dir ? 1 : 0, fingerprint(item))
     }
     async function walk(dir) {
       const pending = [dir]
@@ -153,7 +195,10 @@ export function createFileLocation({ filename, listDir, scanConcurrency = 1, rea
         `)
         for (const root of roots) remove.run(id, root, `${root}/`, `${root}0`)
       }
-      connection.prepare('INSERT INTO locator_entry SELECT ?, * FROM locator_stage').run(id)
+      connection.prepare(`
+        INSERT INTO locator_entry (mount, path, name_key, size, modified, is_dir, md5)
+        SELECT ?, path, name_key, size, modified, is_dir, md5 FROM locator_stage
+      `).run(id)
       connection.prepare('INSERT OR REPLACE INTO locator_mount VALUES (?, ?)').run(id, new Date().toISOString())
       connection.exec('COMMIT')
     } catch (error) {

@@ -376,7 +376,7 @@ async function getLocatorScope(mount) {
 app.get('/api/file-location', async (req, res) => {
   const { mount, q = '', mode = 'all' } = req.query
   const page = Number(req.query.page ?? 1)
-  if (typeof mount !== 'string' || typeof q !== 'string' || q.length > 255 || !['all', 'leaf'].includes(mode) || !Number.isSafeInteger(page) || page < 1 || page > 100000) {
+  if (typeof mount !== 'string' || typeof q !== 'string' || q.length > 255 || !['all', 'leaf', 'duplicates'].includes(mode) || !Number.isSafeInteger(page) || page < 1 || page > 100000) {
     return fail(res, new Error('查询参数无效'), 400)
   }
   try {

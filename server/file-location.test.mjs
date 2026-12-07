@@ -7,11 +7,61 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { DatabaseSync } from 'node:sqlite'
 import { createFileLocation } from './file-location.mjs'
 
 const file = (name) => ({ name, size: 2048, modified: '2026-12-01T00:00:00Z', is_dir: false })
 const folder = (name) => ({ ...file(name), is_dir: true })
 const files = (result) => result.rows.map(({ path }) => path)
+
+test('migrates the old snapshot and groups renamed copies without treating missing hashes as duplicates', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'locator-md5-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const filename = join(root, 'legacy.sqlite')
+  const legacy = new DatabaseSync(filename)
+  legacy.exec(`
+    CREATE TABLE locator_mount (mount TEXT PRIMARY KEY, updated TEXT NOT NULL);
+    CREATE TABLE locator_entry (mount TEXT, path TEXT, name_key TEXT, size INTEGER,
+      modified TEXT NOT NULL, is_dir INTEGER NOT NULL, PRIMARY KEY (mount, path)) WITHOUT ROWID;
+    INSERT INTO locator_mount VALUES ('a', 'old');
+    INSERT INTO locator_entry VALUES ('a', '/A/legacy', 'legacy', 2048, '', 0);
+  `)
+  legacy.close()
+  const md5 = 'ab'.repeat(16)
+  const tagged = (name, size = 2048) => ({ ...file(name), size, hash_info: { md5 } })
+  const a = { id: 'a', mount: '/A', boundaries: [] }
+  const b = { id: 'b', mount: '/B', boundaries: [] }
+  let available = true
+  const aRows = [tagged('source'), { ...file('renamed'), hashinfo: { md5: md5.toUpperCase() } },
+    tagged('different-size', 42), file('missing'), { ...file('invalid'), hash_info: { md5: 'invalid' } },
+    { ...folder('folder'), hash_info: { md5 } }]
+  const index = createFileLocation({ filename, listDir(path) {
+    if (!available) throw Error('offline')
+    return path === '/A' ? aRows : path === '/B' ? [tagged('other-mount')] : []
+  } })
+  t.after(() => index.close())
+  assert.deepEqual(files(index.search('a', '', 1)), ['/A/legacy'])
+  assert.deepEqual(index.search('a', '', 1, 'duplicates').coverage, { files: 1, fingerprinted: 0, unknown: 1 })
+  index.enqueue(a)
+  index.enqueue(b)
+  await index.idle()
+  const found = index.search('a', 'RENAMED', 1, 'duplicates')
+  assert.equal(found.total, 1)
+  assert.equal(found.rows[0].copies, 2)
+  assert.deepEqual(found.rows[0].members.map(({ path }) => path), ['/A/renamed', '/A/source'])
+  assert.deepEqual(found.coverage, { files: 5, fingerprinted: 3, unknown: 2 })
+  assert.equal(index.search('a', '', 2, 'duplicates').rows.length, 0)
+  assert.equal(index.search('b', '', 1, 'duplicates').total, 0)
+  available = false
+  index.enqueue(a)
+  await index.idle()
+  assert.equal(index.search('a', '', 1, 'duplicates').total, 1)
+  available = true
+  aRows.shift()
+  index.enqueue(a, ['/A/source'])
+  await index.idle()
+  assert.equal(index.search('a', '', 1, 'duplicates').total, 0)
+})
 
 test('local index matches names, isolates mounts, and preserves the last successful snapshot', async () => {
   const mount = { id: 'a', mount: '/123', boundaries: ['/123/other'] }
@@ -265,6 +315,7 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
   assert.equal(denied.status, 401)
   assert.match(denied.headers.get('cache-control'), /no-store/)
   assert.equal((await fetch(`${base}/file-location?mount=%2FA`)).status, 401)
+  assert.equal((await fetch(`${base}/file-location?mount=%2FA&mode=duplicates`)).status, 401)
   assert.equal((await fetch(`${base}/file-location`, jsonPost({ mount: '/A', action: 'initialize' }))).status, 401)
   assert.equal((await fetch(unlockUrl, jsonPost({ name: 'wrong' }))).status, 401)
   const allowed = await fetch(unlockUrl, jsonPost({ name: ' exampleperson ' }))
@@ -284,6 +335,7 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
   const leaf = await call('/file-location?mount=%2FA&mode=leaf')
   assert.deepEqual(files(leaf), ['/A/empty'])
   assert.equal(leaf.total, 1)
+  assert.equal((await call('/file-location?mount=%2FA&mode=duplicates')).coverage.fingerprinted, 0)
   assert.equal((await fetch(`${base}/file-location?mount=%2FA&mode=invalid`, { headers: { Cookie: cookie } })).status, 400)
   const initialReads = reads.length
   async function transfer(mode, name) {

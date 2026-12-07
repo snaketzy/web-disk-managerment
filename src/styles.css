@@ -366,6 +366,23 @@ body {
   justify-content: center;
 }
 
+.file-location-duplicate {
+  border-bottom: 1px solid var(--border);
+}
+
+.file-location-duplicate summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+
+.file-location-duplicate ul {
+  margin: 0 12px 8px;
+  padding-inline-start: 24px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
 .panel-footer {
   display: flex;
   align-items: center;

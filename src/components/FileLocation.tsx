@@ -14,7 +14,14 @@ interface SearchPage extends IndexStatus {
   hasMore: boolean
 }
 
-type IndexMode = 'leaf' | 'all'
+interface DuplicatePage extends IndexStatus {
+  rows: { md5: string; size: number; copies: number; members: { path: string; modified: string }[] }[]
+  total: number
+  hasMore: boolean
+  coverage: { files: number; fingerprinted: number; unknown: number }
+}
+
+type IndexMode = 'leaf' | 'all' | 'duplicates'
 class AccessRequired extends Error {}
 
 async function request<T>(path = '', init?: RequestInit): Promise<T> {
@@ -145,7 +152,7 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<IndexMode>('leaf')
   const [page, setPage] = useState(1)
-  const [result, setResult] = useState<SearchPage>()
+  const [result, setResult] = useState<SearchPage | DuplicatePage>()
   const [revision, setRevision] = useState(0)
   const [submitting, setSubmitting] = useState(false)
   const [readError, setReadError] = useState('')
@@ -160,7 +167,7 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
     async function load() {
       let busy = false
       try {
-        const data = await request<SearchPage>(`?${params}`, { signal: controller.signal })
+        const data = await request<SearchPage | DuplicatePage>(`?${params}`, { signal: controller.signal })
         if (controller.signal.aborted) return
         busy = data.busy
         setResult(data)
@@ -205,6 +212,8 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
   const blocked = !result || result.busy || submitting
   const message = mountError || readError || writeError || result?.error
   const progress = result?.progress
+  const duplicatePage = result && 'coverage' in result ? result : undefined
+  const number = (value: number) => value.toLocaleString('zh-CN')
   return (
     <section className="panel panel-active file-location" aria-label="文件定位">
       <div className="panel-toolbar">
@@ -222,12 +231,13 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
         >
           <option value="leaf">末级目录</option>
           <option value="all">全部文件和目录</option>
+          <option value="duplicates">重复文件</option>
         </select>
         <input
           className="file-location-query"
           type="search"
-          aria-label={mode === 'leaf' ? '查询末级目录名称' : '查询文件或目录名称'}
-          placeholder={mode === 'leaf' ? '输入目录名称' : '输入文件或文件夹名称'}
+          aria-label={mode === 'leaf' ? '查询末级目录名称' : mode === 'duplicates' ? '查询副本文件名' : '查询文件或目录名称'}
+          placeholder={mode === 'leaf' ? '输入目录名称' : mode === 'duplicates' ? '输入任一副本文件名' : '输入文件或文件夹名称'}
           value={query}
           maxLength={255}
           disabled={!mount}
@@ -238,7 +248,10 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
         {mount && <span>{mount}</span>}
         {result?.updatedAt && <span>· 最近索引：{formatTime(result.updatedAt)}</span>}
         {!pendingQuery && !readError && result?.updatedAt && (
-          <span>· {result.total.toLocaleString('zh-CN')} {mode === 'leaf' ? '个末级目录' : '个条目'}</span>
+          <span>· {number(result.total)} {mode === 'leaf' ? '个末级目录' : mode === 'duplicates' ? '组重复文件' : '个条目'}</span>
+        )}
+        {!pendingQuery && !readError && duplicatePage?.updatedAt && (
+          <span>· 已识别指纹 {number(duplicatePage.coverage.fingerprinted)} / {number(duplicatePage.coverage.files)} 个文件，{number(duplicatePage.coverage.unknown)} 个无法判定</span>
         )}
         {(result?.busy || submitting) && (
           <span>· {progress?.phase === 'scanning'
@@ -248,9 +261,9 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
         {message && <span className="file-location-error">{message}</span>}
       </div>
       <div className="filelist">
-        <div className="row row-header">
+        {mode !== 'duplicates' && <div className="row row-header">
           <span>{mode === 'leaf' ? '目录位置' : '文件位置'}</span><span className="col-size">{mode === 'leaf' ? '目录容量' : '容量'}</span><span>修改时间</span>
-        </div>
+        </div>}
         <div className="rows">
           {readError && !pendingQuery ? (
             <div className="list-hint">索引读取失败，正在等待重试</div>
@@ -259,7 +272,11 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
           ) : !result.updatedAt ? (
             <div className="list-hint">{result.busy ? '正在读取 123 云盘目录…' : '暂无索引，点击「更新索引」建立'}</div>
           ) : !result.rows.length ? (
-            <div className="list-hint">{mode === 'leaf' ? '没有匹配的末级目录' : '没有匹配的文件或文件夹'}</div>
+            <div className="list-hint">{mode === 'leaf' ? '没有匹配的末级目录' : mode !== 'duplicates'
+              ? '没有匹配的文件或文件夹' : duplicatePage?.coverage.unknown && !duplicatePage.coverage.fingerprinted
+                ? '旧索引尚无文件指纹，点击「更新索引」补齐' : '已识别指纹的文件中没有匹配的重复组'}</div>
+          ) : 'coverage' in result ? (
+            <DuplicateGroups rows={result.rows} />
           ) : (
             result.rows.map((row) => (
               <div className="row" key={row.path}>
@@ -285,4 +302,28 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
       )}
     </section>
   )
+}
+
+function DuplicateGroups({ rows }: { rows: DuplicatePage['rows'] }) {
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  return rows.map(({ md5, size, copies, members }) => {
+    const id = `${md5}:${size}`
+    return (
+      <details key={id} className="file-location-duplicate" onToggle={(event) => {
+        const open = event.currentTarget.open
+        setExpanded((previous) => {
+          if (previous.has(id) === open) return previous
+          const next = new Set(previous)
+          if (open) next.add(id)
+          else next.delete(id)
+          return next
+        })
+      }}>
+        <summary>{members[0].path.split('/').pop()} · {copies.toLocaleString('zh-CN')} 份 · 每份 {formatSize(size)}</summary>
+        {expanded.has(id) && <ul>
+          {members.map(({ path, modified }) => <li key={path}><code title={formatTime(modified)}>{path}</code></li>)}
+        </ul>}
+      </details>
+    )
+  })
 }
