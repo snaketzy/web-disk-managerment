@@ -72,11 +72,17 @@ export interface RcloneJob {
   files?: { name: string; bytes: number; totalBytes: number | null; speedBps?: number | null }[]
 }
 
-/** 同挂载移动/复制的后端异步任务状态（避免长请求被中间层掐断） */
+/** 移动/复制的后端异步任务状态 */
 export interface FsTransferJob {
-  state: 'running' | 'done' | 'error'
+  state: 'running' | 'done' | 'error' | 'canceled'
   mode: 'copy' | 'move'
   message: string
+  route?: 'hk'
+  processedBytes?: number
+  totalBytes?: number | null
+  published?: boolean
+  cancelable?: boolean
+  undeleted?: string[]
   /** OpenList 侧创建的异步任务数量（0 表示同步完成） */
   taskCount: number
   result: { code?: number; message?: string; data?: { message?: string; tasks?: TaskInfo[] } } | null

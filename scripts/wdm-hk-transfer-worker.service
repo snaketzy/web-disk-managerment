@@ -1,0 +1,26 @@
+[Unit]
+Description=WDM Hong Kong transfer worker
+After=wdm-hk-openlist.service
+Requires=wdm-hk-openlist.service
+
+[Service]
+Type=simple
+User=wdm-hk-transfer
+Group=wdm-hk-transfer
+WorkingDirectory=/usr/local/lib/wdm-hk-executor
+EnvironmentFile=/etc/wdm-hk-transfer.env
+ExecStart=/usr/local/lib/wdm-hk-executor/node /usr/local/lib/wdm-hk-executor/hk-transfer-worker.mjs
+UMask=0027
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# Separate bind mounts prevent hard-link publication even on the same filesystem.
+ReadWritePaths=/srv/wdm-hk
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

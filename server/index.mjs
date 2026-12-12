@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import http from 'node:http'
 import https from 'node:https'
+import { isIP } from 'node:net'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { Duplex } from 'node:stream'
@@ -18,6 +19,12 @@ import { hotChartHandler, startHotChartScheduler } from './hot-chart-service.mjs
 import { scanFeralBatch, uploadFeralBatch, validBatchName } from './feral-pan123-batch.mjs'
 import { createPlaybackCache, probeVideoDurationOnEmby } from './pan123-playback-cache.mjs'
 import { createFileLocation } from './file-location.mjs'
+import { fileLocationScopeId } from './file-location-scope.mjs'
+import { createTvNotifier } from './mdo-tv-notify.mjs'
+import { registerEmbyCategories } from './emby-categories.mjs'
+import { isStrmTarget, requireStrmMount, STRM_MOUNT } from './strm-storage.mjs'
+import { classifyHkDestination, createHkTransferClient } from './hk-transfer-client.mjs'
+import { isHkShareFilePath, issueHkFileShare } from './hk-file-share.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -27,8 +34,23 @@ const ROOT = path.resolve(__dirname, '..')
 // 开发（development）默认连本地 OpenList，生产（production）默认连线上 OpenList。
 const NODE_ENV = process.env.NODE_ENV || 'development'
 const isProd = NODE_ENV === 'production'
-dotenv.config({ path: path.join(ROOT, `.env.${NODE_ENV}`) })
-dotenv.config({ path: path.join(ROOT, '.env') })
+const tvProtocolTest = NODE_ENV === 'test' && !!process.env.WDM_MDO_TV_SYNC_TEST_123_URL
+if (!tvProtocolTest) {
+  dotenv.config({ path: path.join(ROOT, `.env.${NODE_ENV}`) })
+  dotenv.config({ path: path.join(ROOT, '.env') })
+}
+
+const strmOnly = process.env.WDM_MDO_STRM_ONLY === '1'
+const strmEnabled = process.env.WDM_MDO_STRM_ENABLED === '1'
+// Reject conflicting modes before opening state, scheduling work, or checking upstream credentials.
+if (strmOnly && !strmEnabled) {
+  throw new Error('WDM_MDO_STRM_ONLY requires WDM_MDO_STRM_ENABLED=1')
+}
+if (strmOnly && ['WDM_MDO_TV_SYNC_PORT', 'WDM_MDO_TV_NOTIFY_URL', 'WDM_MDO_TV_NOTIFY_TOKEN_FILE']
+  .some(name => process.env[name]?.trim())) {
+  throw new Error('WDM_MDO_STRM_ONLY cannot be combined with TV sync or notification configuration')
+}
+const startBackground = !strmOnly && NODE_ENV !== 'test'
 
 const PORT = Number(process.env.PORT || 3001)
 const DEFAULT_OPENLIST_URL = isProd ? 'https://openlist.laybackzzz.com' : 'http://127.0.0.1:5244'
@@ -58,7 +80,7 @@ const PAN123_AUTH_TTL = Number(process.env.PAN123_AUTH_TTL || 21600)
 const pan123LegacyCacheFile = process.env.PAN123_PLAYBACK_CACHE_FILE || path.join(
   os.homedir(), '.local', 'state', 'web-disk-managerment', `pan123-playback-${NODE_ENV}.json`,
 )
-const pan123Playback = createPlaybackCache({
+const pan123Playback = strmOnly ? null : createPlaybackCache({
   filename: process.env.PAN123_PLAYBACK_DB_FILE || `${pan123LegacyCacheFile.replace(/\.json$/i, '')}.sqlite`,
   legacyFilename: pan123LegacyCacheFile,
   namespace: crypto.createHmac('sha256', STRM_FILE_ID_SECRET)
@@ -262,13 +284,71 @@ app.get('/api/storages', async (_req, res) => {
 
 // ---- 文件系统 -------------------------------------------------------------
 
-const locator = createFileLocation({
+const TV_MOUNT = '/123pan'
+const TV_ROOT = `${TV_MOUNT}/tv`
+const tvSync = strmOnly ? null : await loadTvSync()
+const tvNotifier = strmOnly ? null : createTvNotifier({ pullToken: tvSync?.token })
+
+async function loadTvSync() {
+  const portText = process.env.WDM_MDO_TV_SYNC_PORT?.trim()
+  if (!portText) return null
+  if (!/^[1-9]\d{0,4}$/.test(portText) || Number(portText) > 65535) {
+    throw new Error('Invalid WDM_MDO_TV_SYNC_PORT')
+  }
+  const required = (name) => {
+    const value = process.env[name]?.trim()
+    if (!value) throw new Error(`${name} is required for TV sync`)
+    return value
+  }
+  const tokenFile = required('WDM_MDO_TV_SYNC_TOKEN_FILE')
+  const ledgerFile = required('WDM_MDO_TV_SYNC_LEDGER_FILE')
+  const accountKey = required('WDM_MDO_TV_SYNC_ACCOUNT_KEY')
+  const sourceHash = required('WDM_MDO_TV_SYNC_SOURCE_SHA256')
+  if (!/^[a-f0-9]{64}$/.test(sourceHash)) throw new Error('Invalid WDM_MDO_TV_SYNC_SOURCE_SHA256')
+  if (!TOKEN) throw new Error('OPENLIST_TOKEN is required for TV sync')
+  let token
+  try { token = fs.readFileSync(tokenFile, 'utf8').trim() }
+  catch { throw new Error('Cannot read WDM_MDO_TV_SYNC_TOKEN_FILE') }
+  if (!/^[\x21-\x7e]+$/.test(token)) throw new Error('Invalid TV sync token file contents')
+  let base = 'https://open-api.123pan.com'
+  if (NODE_ENV === 'test' && process.env.WDM_MDO_TV_SYNC_TEST_123_URL) {
+    const testUrl = process.env.WDM_MDO_TV_SYNC_TEST_123_URL
+    if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(testUrl) || Number(testUrl.split(':').at(-1)) > 65535) {
+      throw new Error('Invalid WDM_MDO_TV_SYNC_TEST_123_URL')
+    }
+    base = testUrl
+  }
+  const [{ createTvSnapshotStore }, { createTvHttpServer }, source] = await Promise.all([
+    import('./mdo-tv-snapshot.mjs'), import('./mdo-tv-http.mjs'), import('./mdo-tv-source.mjs'),
+  ])
+  const store = createTvSnapshotStore({ ledgerFile, accountKey, sourceKey: sourceHash })
+  return { port: Number(portText), token, base, sourceHash, accountKey, store, createTvHttpServer, ...source }
+}
+
+const tvScanReaders = new WeakMap()
+const locator = strmOnly ? null : createFileLocation({
   filename: process.env.FILE_LOCATION_DB_FILE || path.join(
     os.homedir(), '.local', 'state', 'web-disk-managerment', `file-location-${NODE_ENV}.sqlite`,
   ),
+  tvSnapshots: tvSync?.store,
+  onTvSnapshot: tvNotifier?.notify,
   scanConcurrency: 3,
   readIntervalMs: 450,
-  async listDir(dir) {
+  async listDir(dir, scope) {
+    if (scope?.tvSync === true && (dir === TV_MOUNT || atOrBelow(TV_ROOT, dir))) {
+      if (!tvScanReaders.has(scope)) tvScanReaders.set(scope, createTvReader(scope))
+      const listDirectory = await tvScanReaders.get(scope)
+      if (dir !== TV_MOUNT) {
+        return (await listDirectory(dir)).map((entry) => {
+          const size = entry.byteSize == null ? null : Number(entry.byteSize)
+          return {
+            name: path.posix.basename(entry.path), is_dir: entry.isDirectory, tvFileId: entry.fileId,
+            size: Number.isSafeInteger(size) ? size : null, tvByteSize: entry.byteSize,
+            modified: entry.modifiedAt, hash_info: { md5: entry.md5 },
+          }
+        })
+      }
+    }
     const { json } = await olJson('/api/fs/list', {
       path: dir, page: 1, per_page: 0, refresh: true,
     }, AbortSignal.timeout(30000))
@@ -282,6 +362,64 @@ const locator = createFileLocation({
 })
 const isLocatorMount = (storage) => storage.driver === '123 Open' && !storage.disabled
 const atOrBelow = (root, value) => value === root || value.startsWith(`${root}/`)
+
+function tvMountSource(storages) {
+  const mounts = storages.filter((s) => s.mount_path === TV_MOUNT)
+  if (mounts.length !== 1 || !isLocatorMount(mounts[0])) return null
+  const mount = mounts[0]
+  const boundaries = storages.map((s) => s.mount_path).filter((p) => (
+    typeof p === 'string' && atOrBelow(TV_ROOT, p.replace(/\/+$/, ''))
+  )).map((p) => p.replace(/\/+$/, '')).sort()
+  if (boundaries.includes(TV_ROOT)) return null
+  let addition
+  try { addition = JSON.parse(mount.addition) } catch { return null }
+  const { ClientID, ClientSecret, root_folder_id } = addition ?? {}
+  const rootFolderId = String(root_folder_id)
+  if (typeof ClientID !== 'string' || !ClientID.trim() ||
+      typeof ClientSecret !== 'string' || !ClientSecret.trim() ||
+      !/^(0|[1-9]\d*)$/.test(rootFolderId) ||
+      (typeof root_folder_id !== 'string' && !Number.isSafeInteger(root_folder_id))) return null
+  const sourceHash = crypto.createHash('sha256')
+    .update(JSON.stringify([ClientID, rootFolderId])).digest('hex')
+  if (sourceHash !== tvSync?.sourceHash) return null
+  return { mount, ClientID, ClientSecret, rootFolderId, boundaries }
+}
+
+async function createTvReader(scope) {
+  const response = await olFetch('/api/admin/storage/list', {
+    headers: authHeaders(), signal: AbortSignal.timeout(15000), redirect: 'error',
+  })
+  const { code, data } = await parseJson(response)
+  const storages = data?.content
+  const source = response.status === 200 && code === 200 && Array.isArray(storages) &&
+    !(data.total > storages.length) && tvMountSource(storages)
+  if (!source || (scope && (scope.id !== locatorScope(source.mount, storages).id ||
+      JSON.stringify(scope.boundaries.filter((p) => atOrBelow(TV_ROOT, p)).sort()) !== JSON.stringify(source.boundaries)))) {
+    throw new Error('TV sync source or mount boundaries do not match')
+  }
+  const { ClientID, ClientSecret, rootFolderId, boundaries } = source
+  let tokenRequest
+  const { listDirectory } = tvSync.createTvSource({
+    rootFolderId,
+    async readPage({ parentId, cursor }) {
+      tokenRequest ??= pan123Token(ClientID, ClientSecret, tvPan123Read, tvPan123Tokens)
+      const token = await tokenRequest
+      return tvSync.readTvOpenApiPage({ read: tvPan123Read, token, parentId, cursor })
+    },
+  })
+  return async (dir) => {
+    if (typeof dir !== 'string' || !atOrBelow(TV_ROOT, dir) ||
+        dir.slice(TV_MOUNT.length + 1).split('/').some((part) => !part || part === '.' || part === '..' || /[\\\0]/.test(part)) ||
+        boundaries.some((boundary) => atOrBelow(boundary, dir))) {
+      throw new Error('TV sync directory is outside the authorized source')
+    }
+    const rows = await listDirectory(dir)
+    if (!boundaries.length) return rows
+    // A mount can also shadow a file in this directory, not just a child directory.
+    return rows.map((row) => boundaries.includes(row.path) ? { ...row, fileId: null } : row)
+  }
+}
+
 let locatorStorageCache
 let locatorStorageRequest
 async function locatorStorages() {
@@ -301,10 +439,10 @@ async function locatorStorages() {
 function locatorScope(storage, storages) {
   const mount = storage.mount_path
   return {
-    id: JSON.stringify([OPENLIST_URL, storage.id, mount, storage.addition
-      ? crypto.createHash('sha256').update(storage.addition).digest('hex') : '']),
+    id: fileLocationScopeId(OPENLIST_URL, storage),
     mount,
     boundaries: storages.filter((s) => s.mount_path.startsWith(`${mount}/`)).map((s) => s.mount_path),
+    ...(tvSync && mount === TV_MOUNT && tvMountSource(storages) ? { tvSync: true } : {}),
   }
 }
 
@@ -478,6 +616,29 @@ app.get('/api/fs/get', async (req, res) => {
   }
 })
 
+// This management endpoint stays behind the WDM login; only Hong Kong serves the public URL.
+app.post('/api/fs/hk-share', async (req, res) => {
+  res.set('Cache-Control', 'no-store')
+  const filePath = req.body?.path
+  if (!isHkShareFilePath(filePath)) return fail(res, new Error('仅支持阿里云香港的单个文件'), 400)
+
+  const secret = process.env.HK_FILE_SHARE_SECRET
+  const publicOrigin = process.env.HK_FILE_SHARE_ORIGIN
+  if (!secret || !publicOrigin) return fail(res, new Error('香港文件分享尚未启用'), 503)
+  try {
+    const { status, json } = await olJson('/api/fs/get', { path: filePath })
+    if (status !== 200 || json?.code !== 200) {
+      return fail(res, new Error(json?.message || '无法读取香港文件信息'), status === 404 || json?.code === 404 ? 404 : 502)
+    }
+    const file = json.data
+    if (file?.is_dir !== false) return fail(res, new Error('不能分享目录'), 400)
+    const data = issueHkFileShare({ secret, publicOrigin, path: filePath, size: file.size, modified: file.modified })
+    res.json({ code: 200, message: 'success', data })
+  } catch (e) {
+    fail(res, e)
+  }
+})
+
 const forward = (pathname) => async (req, res) => {
   try {
     const { status, json } = await olJson(pathname, req.body)
@@ -510,6 +671,33 @@ app.post('/api/fs/remove', forward('/api/fs/remove'))
 // 实测可达 2 分钟以上。若让浏览器一直挂着这个请求，会被中间层掐断（Cloudflare 524 / 网络空闲 ETIMEDOUT）。
 // 故改为后端异步任务：POST 立即返回 jobId，实际调用在后台跑；前端轮询 GET 拿状态。
 const transferJobs = new Map()
+const hkTransferJobs = new Map()
+const hkTransferRetention = 48 * 60 * 60 * 1000
+const hkTransferSourceRoots = new Set(['/115', '/cos', '/r2', '/feral', '/Emby-strm', '/baidu', '/quark'])
+let hkTransferClient
+
+function getHkTransferClient() {
+  return hkTransferClient ??= createHkTransferClient({
+    baseUrl: process.env.WDM_HK_TRANSFER_URL,
+    token: process.env.WDM_HK_TRANSFER_TOKEN,
+  })
+}
+
+function refreshHkTransfer(entry, job) {
+  if (entry.refreshed || job.state === 'running' ||
+      (job.state !== 'done' && !job.published && !job.undeleted?.length)) return
+  entry.refreshed = true
+  const { mode, src_dir, dst_dir, names } = entry.input
+  const dirs = [...new Set(mode === 'move' ? [dst_dir, src_dir] : [dst_dir])]
+  if (mode === 'move') invalidatePan123Playback(src_dir, dst_dir)
+  void Promise.allSettled(dirs.map((dir) => olJson('/api/fs/list', {
+    path: dir, page: 1, per_page: 1, refresh: true,
+  }, AbortSignal.timeout(15_000)))).then(() => scheduleLocatedFiles(dirs, names))
+}
+
+function hkTransferView(entry, job) {
+  return { ...job, mode: entry.input.mode, route: 'hk', taskCount: 0, result: null }
+}
 
 async function runFsTransfer(job, { mode, src_dir, dst_dir, names }) {
   const pathname = mode === 'copy' ? '/api/fs/copy' : '/api/fs/move'
@@ -539,12 +727,54 @@ async function runFsTransfer(job, { mode, src_dir, dst_dir, names }) {
   job.message = job.taskCount ? `已提交 ${job.taskCount} 项任务` : String(json?.data?.message || '完成')
 }
 
-app.post('/api/fs/transfer', (req, res) => {
+app.post('/api/fs/transfer', async (req, res) => {
   const { mode, src_dir, dst_dir, names } = req.body || {}
-  if ((mode !== 'copy' && mode !== 'move') || !src_dir || !dst_dir || !Array.isArray(names) || !names.length) {
+  if ((mode !== 'copy' && mode !== 'move') || typeof src_dir !== 'string' || !src_dir ||
+      !Array.isArray(names) || !names.length || names.some((name) => typeof name !== 'string' ||
+        !name || name === '.' || name === '..' || /[\\/\u0000-\u001f\u007f]/.test(name))) {
     return fail(res, new Error('参数不完整'), 400)
   }
+  let hkDestination
+  try {
+    hkDestination = classifyHkDestination(dst_dir)
+  } catch (e) {
+    return fail(res, e, 400)
+  }
   const jobId = crypto.randomUUID()
+  if (hkDestination) {
+    const sourceMount = `/${src_dir.split('/')[1] ?? ''}`
+    if (!hkTransferSourceRoots.has(sourceMount)) {
+      return fail(res, new Error('该来源尚未通过香港直拉验收，不会回退到原传输链路'), 409)
+    }
+    const now = Date.now()
+    for (const [id, entry] of hkTransferJobs) {
+      if (now - entry.startedAt > hkTransferRetention) hkTransferJobs.delete(id)
+    }
+    if (hkTransferJobs.size >= 2048) return fail(res, new Error('香港任务记录已满'), 503)
+    const input = { id: jobId, mode, src_dir, dst_dir, names }
+    const entry = { input, startedAt: now, refreshed: false }
+    hkTransferJobs.set(jobId, entry)
+    const response = () => res.json({ code: 200, message: 'success', data: { jobId, route: 'hk' } })
+    let uncertain = false
+    try {
+      const client = getHkTransferClient()
+      let job
+      try {
+        job = await client.start(input)
+      } catch (error) {
+        if (!['HK_TRANSFER_TRANSPORT', 'HK_TRANSFER_PROTOCOL'].includes(error?.code)) throw error
+        uncertain = true
+        // The first request may have been accepted before its response was lost.
+        job = await client.start(input)
+      }
+      refreshHkTransfer(entry, job)
+      return response()
+    } catch (e) {
+      if (!uncertain) hkTransferJobs.delete(jobId)
+      const error = uncertain ? new Error(`${e.message}；无法确认是否已接单（任务号 ${jobId}）`) : e
+      return fail(res, error, e?.code === 'HK_TRANSFER_INPUT' ? 400 : 502)
+    }
+  }
   const job = { state: 'running', mode, message: '准备中…', taskCount: 0, result: null }
   transferJobs.set(jobId, job)
   runFsTransfer(job, { mode, src_dir, dst_dir, names }).catch((e) => {
@@ -554,10 +784,33 @@ app.post('/api/fs/transfer', (req, res) => {
   res.json({ code: 200, message: 'success', data: { jobId } })
 })
 
-app.get('/api/fs/transfer/:id', (req, res) => {
+app.get('/api/fs/transfer/:id', async (req, res) => {
+  res.set('Cache-Control', 'no-store')
+  const entry = hkTransferJobs.get(req.params.id)
+  if (entry) {
+    try {
+      const job = await getHkTransferClient().get(req.params.id)
+      refreshHkTransfer(entry, job)
+      return res.json({ code: 200, message: 'success', data: hkTransferView(entry, job) })
+    } catch (e) {
+      return fail(res, e, e?.status === 404 ? 404 : 502)
+    }
+  }
   const job = transferJobs.get(req.params.id)
   if (!job) return fail(res, new Error('任务不存在或已过期'), 404)
   res.json({ code: 200, message: 'success', data: job })
+})
+
+app.post('/api/fs/transfer/:id/cancel', async (req, res) => {
+  const entry = hkTransferJobs.get(req.params.id)
+  if (!entry) return fail(res, new Error('香港任务不存在或已过期'), 404)
+  try {
+    const job = await getHkTransferClient().cancel(req.params.id)
+    refreshHkTransfer(entry, job)
+    res.json({ code: 200, message: 'success', data: hkTransferView(entry, job) })
+  } catch (e) {
+    fail(res, e, [404, 409].includes(e?.status) ? e.status : 502)
+  }
 })
 
 app.post('/api/fs/newfile', async (req, res) => {
@@ -589,6 +842,9 @@ app.post('/api/fs/upload', upload.single('file'), async (req, res) => {
 app.get('/api/admin/storages', async (_req, res) => {
   try {
     const { status, json } = await olGetJson('/api/admin/storage/list')
+    for (const storage of json?.data?.content ?? []) {
+      if (storage.mount_path === STRM_MOUNT) storage.addition = '{}'
+    }
     res.status(status).json(json)
   } catch (e) {
     fail(res, e)
@@ -731,11 +987,11 @@ app.post('/api/task/:kind/:action', async (req, res) => {
 const PAN123_BASE = 'https://open-api.123pan.com'
 const PAN123_HEADERS = () => ({ 'Content-Type': 'application/json', Platform: 'open_platform' })
 
-async function pan123Read(pathname, init, errorMessage) {
-  const res = await fetch(PAN123_BASE + pathname, init)
+async function pan123Read(pathname, init, errorMessage, base = PAN123_BASE) {
+  const res = await fetch(base + pathname, init)
   const json = await parseJson(res)
   if (res.status >= 400 || json.code !== 0) {
-    const error = new Error(json.message || errorMessage)
+    const error = new Error(base === PAN123_BASE && init.redirect !== 'error' ? json.message || errorMessage : errorMessage)
     error.rateLimited = res.status === 429 || Number(json.code) === 429
     error.retryAfter = res.headers.get('retry-after')
     throw error
@@ -743,8 +999,10 @@ async function pan123Read(pathname, init, errorMessage) {
   return json.data
 }
 
-async function pan123Token(clientId, clientSecret, read = pan123Read) {
-  const cached = cacheGet(pan123TokenCache, clientId)
+async function pan123Token(clientId, clientSecret, read = pan123Read, cache = pan123TokenCache) {
+  const cacheKey = cache === pan123TokenCache ? clientId : crypto.createHash('sha256')
+    .update(JSON.stringify([clientId, clientSecret])).digest('hex')
+  const cached = cacheGet(cache, cacheKey)
   if (cached) return cached.token
   const data = await read('/api/v1/access_token', {
     method: 'POST',
@@ -759,7 +1017,7 @@ async function pan123Token(clientId, clientSecret, read = pan123Read) {
     Number.isFinite(expiredAt) && expiredAt > 0
       ? Math.max(60000, expiredAt * 1000 - Date.now() - 600000)
       : PAN123_CACHE_TTL * 1000
-  cacheSet(pan123TokenCache, clientId, { token, expiresAt: Date.now() + ttlMs })
+  cacheSet(cache, cacheKey, { token, expiresAt: Date.now() + ttlMs })
   return token
 }
 
@@ -1398,7 +1656,26 @@ app.post('/api/pan123/exists', async (req, res) => {
 })
 
 // ---- 123 盘 strm 管理系统 ---------------------------------------------------
-// 目标：选 123 源目录/单文件 → 递归扫描 → 生成 .strm → 上传到多个目标挂载。
+// 目标：选 123 源目录/单文件，在阿里云 STRM 专用挂载下生成文件。
+
+async function strmRoot() {
+  const { json } = await olGetJson('/api/admin/storage/list', {}, AbortSignal.timeout(15000))
+  if (json?.code !== 200) throw new Error(json?.message || '无法获取 OpenList 挂载配置')
+  return requireStrmMount(json.data?.content ?? [], EMBY_SSH_HOST)
+}
+
+app.get('/api/strm/targets', async (req, res) => {
+  const target = req.query.path ?? STRM_MOUNT
+  if (!isStrmTarget(target)) return fail(res, new Error('STRM 目标目录不在专用挂载内'), 400)
+  try {
+    await strmRoot()
+    const { json } = await olJson('/api/fs/list', { path: target, page: 1, per_page: 0, refresh: true })
+    if (json?.code !== 200) throw new Error(json?.message || '无法读取 STRM 目标目录')
+    res.json(json)
+  } catch (e) {
+    fail(res, e, e.status)
+  }
+})
 // 生成固定的 fileID 播放入口，不在批量生成时请求直链。
 
 const STRM_VIDEO_EXTS = new Set([
@@ -1412,8 +1689,18 @@ let strmPan123Queue = Promise.resolve()
 let strmPan123NextRequest = 0
 let strmPan123CooldownError
 
-// All STRM jobs share the same request pace and cooldown, not just their own workers.
+// STRM jobs and TV sync share request pacing and cooldown across all readers.
 function strmPan123Read(pathname, init, errorMessage) {
+  return queuedPan123Read(pathname, init, errorMessage)
+}
+
+const tvPan123Tokens = new Map()
+function tvPan123Read(pathname, init) {
+  return queuedPan123Read(pathname, { ...init, redirect: 'error' }, 'TV sync 123 request failed', tvSync.base)
+    .catch(() => { throw new Error('TV sync 123 request failed') })
+}
+
+function queuedPan123Read(pathname, init, errorMessage, base) {
   const result = strmPan123Queue.then(async () => {
     for (let attempt = 0; ; attempt += 1) {
       const wait = strmPan123NextRequest - Date.now()
@@ -1421,7 +1708,7 @@ function strmPan123Read(pathname, init, errorMessage) {
       if (wait > 0) await delay(wait)
       strmPan123NextRequest = Date.now() + STRM_PAN123_REQUEST_GAP_MS
       try {
-        return await pan123Read(pathname, { ...init, signal: AbortSignal.timeout(15_000) }, errorMessage)
+        return await pan123Read(pathname, { ...init, signal: AbortSignal.timeout(15_000) }, errorMessage, base)
       } catch (e) {
         if (!e.rateLimited) throw e
         const retryAfterMs = /^\d+$/.test(e.retryAfter)
@@ -1555,7 +1842,9 @@ async function runStrmJob(job, { sources, dstDirs }) {
       for (const dst of dstDirs) {
         const strmName = f.name.replace(/\.[^.]+$/, '') + '.strm'
         const dir = f.relDir ? joinPath(dst, f.relDir) : dst
-        targets.push({ src: f.src, dst: joinPath(dir, strmName) })
+        const target = joinPath(dir, strmName)
+        if (!isStrmTarget(target)) throw new Error(`无效的 STRM 文件路径：${target}`)
+        targets.push({ src: f.src, dst: target })
       }
     }
 
@@ -1570,6 +1859,7 @@ async function runStrmJob(job, { sources, dstDirs }) {
 
     // 3. 共享源目录查询；目标写入维持独立的工作池。
     job.phase = 'generate'
+    await strmRoot()
     const sourceUrls = new Map()
     const batch = createStrmPan123Batch()
     await runPool(targets, 8, async (t) => {
@@ -1628,6 +1918,9 @@ app.post('/api/strm/generate', async (req, res) => {
   const { sources, dstDirs } = req.body || {}
   if (!Array.isArray(sources) || !sources.length) return fail(res, new Error('请选择要生成的源目录或文件'), 400)
   if (!Array.isArray(dstDirs) || !dstDirs.length) return fail(res, new Error('请至少选择一个目标目录'), 400)
+  if (!dstDirs.every(isStrmTarget)) return fail(res, new Error('STRM 目标目录必须位于阿里云专用挂载内'), 400)
+  try { await strmRoot() }
+  catch (e) { return fail(res, e, e.status) }
   const id = crypto.randomUUID()
   const job = {
     state: 'running',
@@ -1639,7 +1932,7 @@ app.post('/api/strm/generate', async (req, res) => {
     errors: [],
   }
   strmJobs.set(id, job)
-  void runStrmJob(job, { sources, dstDirs })
+  void runStrmJob(job, { sources, dstDirs: [...new Set(dstDirs)] })
   res.json({ code: 200, message: 'success', data: { jobId: id } })
 })
 
@@ -2213,6 +2506,13 @@ app.post('/api/rclone/transfer', async (req, res) => {
   if (!srcDir || !dstDir || !dstMount || !Array.isArray(names) || !names.length) {
     return fail(res, new Error('参数不完整'), 400)
   }
+  try {
+    if (classifyHkDestination(dstDir) || classifyHkDestination(dstMount)) {
+      return fail(res, new Error('香港目标仅支持普通复制或移动，请使用香港直拉任务'), 400)
+    }
+  } catch (e) {
+    return fail(res, e, 400)
+  }
   const jobId = crypto.randomUUID()
   const job = {
     state: 'running', mode, progress: 0, done: 0, total: names.length, message: '准备中…', error: '',
@@ -2514,7 +2814,7 @@ async function runMd5Scan() {
   try {
     const { json } = await olGetJson('/api/admin/storage/list')
     const sftpMounts = (json.data?.content || []).filter(
-      (s) => s.driver === 'SFTP' && s.status === 'work',
+      (s) => s.driver === 'SFTP' && s.status === 'work' && s.mount_path !== STRM_MOUNT,
     )
     for (const rec of sftpMounts) {
       let addition = {}
@@ -2559,8 +2859,10 @@ async function runMd5Scan() {
 
 // 启动后 10 秒跑一次，之后每 30 分钟增量扫描
 const SCAN_INTERVAL_MS = 30 * 60 * 1000
-setTimeout(() => void runMd5Scan(), 10000)
-setInterval(() => void runMd5Scan(), SCAN_INTERVAL_MS)
+if (startBackground) {
+  setTimeout(() => void runMd5Scan(), 10000)
+  setInterval(() => void runMd5Scan(), SCAN_INTERVAL_MS)
+}
 
 // 查询扫描状态
 app.get('/api/sftp/md5/scan', (_req, res) => {
@@ -3060,7 +3362,7 @@ async function pansouSchedulerTick() {
     }
   }
 }
-setInterval(() => void pansouSchedulerTick(), 60 * 1000)
+if (startBackground) setInterval(() => void pansouSchedulerTick(), 60 * 1000)
 
 // ---- Emby 控制面板 ---------------------------------------------------------
 // 目标 Emby 与 Web 管理器同机（阿里云 VPS），后端走 127.0.0.1 直连，避免暴露公网端口。
@@ -3078,7 +3380,6 @@ const EMBY_SSH_PASSWORD = process.env.EMBY_SSH_PASSWORD || ''
 // 允许通过面板重启的服务（白名单，避免任意命令执行）
 // 容器目标形如 docker:<name>，仅放行名字安全且含 emby 的容器（如 emby / ai-emby）
 const EMBY_RESTART_ALLOW = new Set([
-  'rclone-emby.service',
   'rclone-emby-cdn.service',
   'emby-tmdb-hosts.service',
 ])
@@ -3398,7 +3699,7 @@ async function embySshRun(script, { timeoutMs = 30000 } = {}) {
 // 采集服务/容器/挂载状态：远端输出 TSV，Node 侧解析为结构化 JSON
 const EMBY_STATUS_SCRIPT = [
   'set +e',
-  'for s in rclone-emby.service rclone-emby-cdn.service emby-tmdb-hosts.service; do',
+  'for s in rclone-emby-cdn.service emby-tmdb-hosts.service; do',
   '  act=$(systemctl show -p ActiveState --value "$s" 2>/dev/null)',
   '  sub=$(systemctl show -p SubState --value "$s" 2>/dev/null)',
   '  since=$(systemctl show -p ExecMainStartTimestamp --value "$s" 2>/dev/null)',
@@ -3409,7 +3710,7 @@ const EMBY_STATUS_SCRIPT = [
   '  printf "DOCKER\\t%s\\t%s\\n" "$n" "$cs"',
   'done',
   'for m in /srv/emby-cos /srv/emby-cdn; do',
-  '  src=$(findmnt -no SOURCE --target "$m" 2>/dev/null)',
+  '  src=$(findmnt -no SOURCE --mountpoint "$m" 2>/dev/null)',
   '  printf "MOUNT\\t%s\\t%s\\n" "$m" "$src"',
   'done',
 ].join('\n')
@@ -3471,26 +3772,153 @@ app.post('/api/emby/system/restart', async (req, res) => {
 
 // ---- 生产环境托管前端静态资源 --------------------------------------------
 
-const distDir = path.resolve(__dirname, '../dist')
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir))
-  app.get('*', (_req, res) => res.sendFile(path.join(distDir, 'index.html')))
+async function readCategoryStrm(filePath) {
+  const signal = AbortSignal.timeout(15000)
+  const { json } = await olJson('/api/fs/get', { path: filePath }, signal)
+  if (json?.code !== 200) throw new Error(json?.message || '无法读取 STRM 文件')
+  const url = new URL(json.data?.raw_url || '/', OPENLIST_URL)
+  if (url.origin !== new URL(OPENLIST_URL).origin || !url.pathname.startsWith(`/p${STRM_MOUNT}/`)) {
+    throw new Error('STRM 代理下载地址无效')
+  }
+  const response = await olFetch(url.pathname + url.search, {
+    headers: { Range: 'bytes=0-16384' }, redirect: 'error', signal,
+  })
+  if (![200, 206].includes(response.status)) throw new Error(`无法比较 STRM 内容（HTTP ${response.status}）`)
+  const text = await response.text()
+  if (Buffer.byteLength(text) > 16384) throw new Error('STRM 文件过大，不能自动匹配')
+  return text
 }
 
-app.listen(PORT, () => {
-  console.log(`[web-disk-managerment] server on http://127.0.0.1:${PORT}`)
-  console.log(`[web-disk-managerment] env=${NODE_ENV} OpenList -> ${OPENLIST_URL} (token: ${TOKEN ? 'set' : 'empty'})${OPENLIST_ORIGIN ? ` | 直连源站 ${OPENLIST_ORIGIN}${OPENLIST_HOST ? ` (Host: ${OPENLIST_HOST})` : ''}` : ''}`)
-  try {
-    getHotChartStore()
-  } catch (error) {
-    console.warn('[hot-charts] SQLite initialization failed:', error?.code || error?.name)
+if (!strmOnly) {
+  registerEmbyCategories(app, { olJson, fail, rootPath: strmRoot, readStrm: readCategoryStrm })
+  const distDir = path.resolve(__dirname, '../dist')
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir))
+    app.get('*', (_req, res) => res.sendFile(path.join(distDir, 'index.html')))
   }
-  startHotChartScheduler({
-    enabled: NODE_ENV !== 'test' && process.env.WDM_HOT_COLLECT_ENABLED !== '0',
-    collect: async () => {
-      const { hotChartSources } = await import('./hot-chart-sources.mjs')
-      await getHotChartStore().collectDue(hotChartSources)
-    },
-    onError: (error) => console.warn('[hot-charts] scheduler failed:', error?.code || error?.name),
+}
+
+if (tvSync) {
+  locator.status(TV_MOUNT)
+  const server = tvSync.createTvHttpServer({
+    token: tvSync.token, store: tvSync.store, accountKey: tvSync.accountKey, createReader: () => createTvReader(),
   })
-})
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(tvSync.port, '127.0.0.1', resolve)
+  })
+  console.log(`[mdo-tv-sync] listening on http://127.0.0.1:${tvSync.port}`)
+}
+
+if (strmEnabled) {
+  let t9
+  try {
+    const { readStrmConfig, startStrmService } = await import('./mdo-strm-http.mjs')
+    const { StrmError } = await import('./mdo-strm-artifact.mjs')
+    const config = readStrmConfig(process.env)
+    const verifiedId = process.env.WDM_MDO_STRM_PLAYBACK_CLIENT_ID_SHA256
+    const originText = process.env.STRM_FILE_ID_ORIGIN || STRM_FILE_ID_ORIGIN
+    const origin = new URL(originText)
+    if (!STRM_FILE_ID_SECRET || STRM_FILE_ID_SECRET === 'wdm-strm' ||
+        !/^[a-f0-9]{64}$/.test(verifiedId) || /[\s\x00-\x1f\x7f]/.test(originText) ||
+        origin.protocol !== 'https:' || origin.href !== `${origin.origin}/` ||
+        isIP(origin.hostname) || origin.hostname.startsWith('[') ||
+        [TOKEN, STRM_FILE_ID_SECRET, tvSync?.token].some(value =>
+          value && config.token.equals(Buffer.from(`Bearer ${value}`)))) {
+      throw new Error()
+    }
+
+    const unavailable = transient => new StrmError('SOURCE_UNAVAILABLE', transient)
+    const credentials = async signal => {
+      let creds
+      try {
+        creds = await pan123CredsForPath('/123pan', () => olGetJson('/api/admin/storage/list', {}, signal))
+      } catch (error) {
+        throw unavailable(signal.aborted || error instanceof TypeError ||
+          ['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ETIMEDOUT'].includes(error?.code))
+      }
+      if (crypto.createHash('sha256').update(creds.ClientID).digest('hex') !== verifiedId) throw unavailable()
+      return creds
+    }
+    await credentials(AbortSignal.timeout(10000))
+    const tokenCache = new Map()
+
+    t9 = await startStrmService(config, async fileId => {
+      if (!STRM_FILE_ID_PATTERN.test(fileId)) throw unavailable()
+      const signal = AbortSignal.timeout(10000)
+      const { ClientID, ClientSecret } = await credentials(signal)
+      const checkedFetch = async (url, init) => {
+        try {
+          return await fetch(url, { ...init, redirect: 'manual', signal })
+        } catch {
+          throw unavailable(true)
+        }
+      }
+      const transientStatus = status => status === 408 || status === 429 || (status >= 500 && status <= 599)
+      const read = async (endpoint, init) => {
+        const res = await checkedFetch(PAN123_BASE + endpoint, init)
+        let json
+        try { json = await parseJson(res) } catch { throw unavailable(signal.aborted || transientStatus(res.status)) }
+        if (!res.ok || json?.code !== 0) throw unavailable(transientStatus(res.status) || Number(json?.code) === 429)
+        return json.data
+      }
+
+      try {
+        const token = await pan123Token(ClientID, ClientSecret, read, tokenCache)
+        const raw = await pan123RawLinkById(token, fileId, read)
+        if (/[\s\x00-\x1f\x7f]/.test(raw)) throw unavailable()
+        const target = pan123PlaybackTarget(raw)
+        if (PAN123_AUTH_KEY) target.searchParams.delete('auth_key')
+        const response = await checkedFetch(pan123SignDirectLink(target.href), { headers: { Range: 'bytes=0-0' } })
+        try {
+          if (response.status !== 206 || !/^bytes 0-0\/[1-9][0-9]*$/.test(response.headers.get('content-range') ?? '')) {
+            throw unavailable(transientStatus(response.status))
+          }
+          const reader = response.body?.getReader()
+          try {
+            if ((await reader?.read())?.value?.length !== 1) throw unavailable()
+          } finally {
+            await reader?.cancel().catch(() => {})
+            reader?.releaseLock()
+          }
+        } finally {
+          await response.body?.cancel().catch(() => {})
+        }
+        return `${origin.origin}/api/stream/pan123/${fileId}?sign=${strmFileIdSignature(fileId).toString('hex')}\n`
+      } catch (error) {
+        throw error instanceof StrmError ? error : unavailable(signal.aborted)
+      }
+    }, () => console.error('[mdo-strm] worker failed'))
+    console.log(`[mdo-strm] listening on http://127.0.0.1:${config.port}`)
+  } catch {
+    throw new Error('Cannot start private T-9 service')
+  }
+  let stopping = false
+  const stop = () => {
+    if (stopping) return
+    stopping = true
+    void t9.close().then(() => process.exit(0), () => process.exit(1))
+  }
+  process.once('SIGTERM', stop)
+  process.once('SIGINT', stop)
+}
+
+if (!strmOnly) {
+  const mainServer = app.listen(PORT, NODE_ENV === 'test' ? '127.0.0.1' : undefined, () => {
+    console.log(`[web-disk-managerment] server on http://127.0.0.1:${mainServer.address().port}`)
+    console.log(`[web-disk-managerment] env=${NODE_ENV} OpenList -> ${OPENLIST_URL} (token: ${TOKEN ? 'set' : 'empty'})${OPENLIST_ORIGIN ? ` | 直连源站 ${OPENLIST_ORIGIN}${OPENLIST_HOST ? ` (Host: ${OPENLIST_HOST})` : ''}` : ''}`)
+    try {
+      getHotChartStore()
+    } catch (error) {
+      console.warn('[hot-charts] SQLite initialization failed:', error?.code || error?.name)
+    }
+    startHotChartScheduler({
+      enabled: startBackground && process.env.WDM_HOT_COLLECT_ENABLED !== '0',
+      collect: async () => {
+        const { hotChartSources } = await import('./hot-chart-sources.mjs')
+        await getHotChartStore().collectDue(hotChartSources)
+      },
+      onError: (error) => console.warn('[hot-charts] scheduler failed:', error?.code || error?.name),
+    })
+  })
+}

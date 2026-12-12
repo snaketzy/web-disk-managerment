@@ -209,11 +209,6 @@ export function createHotChartStore({ filename, now = Date.now, onError = () => 
   }
   const addSnapshot = db.prepare('INSERT INTO hot_chart_snapshots (source, collected_at, charts_json) VALUES (?, ?, ?)')
   const addEntry = db.prepare('INSERT INTO hot_chart_entries VALUES (?, ?, ?, ?)')
-  const prune = db.prepare(`
-    DELETE FROM hot_chart_snapshots WHERE source = ? AND id < (
-      SELECT id FROM hot_chart_snapshots WHERE source = ? ORDER BY id DESC LIMIT 1 OFFSET 29
-    )
-  `)
   function writeSnapshot(source, time, charts) {
     const headers = charts.map(({ entries, ...header }) => header)
     const { lastInsertRowid } = addSnapshot.run(source, time, JSON.stringify(headers))
@@ -222,7 +217,6 @@ export function createHotChartStore({ filename, now = Date.now, onError = () => 
         addEntry.run(lastInsertRowid, chartIndex, entryIndex, JSON.stringify(entry))
       })
     })
-    prune.run(source, source)
   }
   const columns = new Set(db.prepare('PRAGMA table_info(hot_chart_sources)').all().map(({ name }) => name))
   if (columns.has('charts_json')) {

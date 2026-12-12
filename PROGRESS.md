@@ -1394,6 +1394,7 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 现象：11:00 收到三封「check failed」邮件（115/123/夸克），报错均为 `page.goto: Timeout 20000ms exceeded`（115 另有一次 `page.waitForFunction` 超时）。
 - 根因：三个 timer 均设 `OnCalendar=*-*-* *:00:00`，整点**同一秒并发**启动三台无头 Chromium；本机仅 **1.6 GB 内存**，并发抢内存/CPU → 页面加载超时，且总耗时超 `TimeoutStartSec=90s` 被 systemd 强杀。11:20 重启时 115/123 又并发一次，123 再次超时 → 证实「并发即超时，单跑正常」。
 - 修复：三 timer **错峰**——`123pan-monitor` `*:00:00`、`115pan-monitor` `*:20:00`、`quarkpan-monitor` `*:40:00`（各隔 20 分钟）。已推 unit、`daemon-reload`、`restart` timer。
+- 已取消全部网盘套餐监控（2026-12-11）：按用户要求，阿里云的 123 云盘、115 网盘和夸克网盘定时器均已确认禁用且无下次触发，对应服务均无运行进程。保留脚本和共用邮件配置，不再执行本节的启用或重启步骤。
 - 验证：夸克单跑 `Result=success`，16 条价格 0 变化，未发信；timer 下一次触发分别为 12:00 / 12:20 / 12:40。
 - 备注：单跑偶发超时（如 115 于 10:34 单独失败一次）属站点侧瞬时慢，非并发问题；如需进一步降噪，可给三个脚本各加一次「失败重试」。
 
@@ -1523,6 +1524,28 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - [x] 移除芒果 TV、PanHub（保留七源，不删除历史 SQLite 数据）：采集器、存储来源清单、两组测试、前端类型与页面、接口约定均已同步。本地后端已重启，实测总榜返回六类、停用来源返回 `400`、浏览器仅显示七个来源；28 项后端测试、前端构建和差异检查通过。未部署生产。
 - 维护：执行人从每个步骤开始时登记进行中，逐文件记录路径及状态，完成一份即更新。检查点为文档核验、本地实现验收、生产接口验收；未经明确同意不提交或推送。
 
+### 热搜榜生产发布
+
+- [x] 目标 Vultr `/opt/web-disk-manager`，单独发布 `f9b43f7` 热搜范围。基线后端 `6292793d257964c942579fec101e07c920cddd3dc2939e3f0a498bd1a9bfd901`；生产前端 `index-766a0097ec12.js`、`index-0d9a2c522691.css`。Node v24，现网健康。
+- [x] `server/index.mjs` 仅叠加本次热榜路由和初始化；另打包 `server/hot-chart-sources.mjs`、`server/hot-chart-service.mjs`、`server/hot-chart-store.mjs`，Vultr Node 语法检查通过。
+- [x] 前端隔离基线：重建 `59bc812` 的 JS 与线上 SHA-256 一致，CSS 仅同一加宽规则的顺序不同；`f9b43f7` 隔离构建和 28 项后端测试通过。制品 `index-CfUrhp6T.js`、`index-SyWP61_Q.css`，包哈希已在远端核验。
+- [x] 隔离预采集：Vultr `/tmp/wdm-hot-prod.oOf8eT2X` 七源均已入库；总榜六类，无缺源。预采集库已安装为 `/opt/web-disk-manager/data/hot-charts-production.sqlite`。
+- [x] 前后端切换完成；备份 `/opt/web-disk-manager.hot-charts-backup.28dg3S2y`，仅重启 WDM（PM2 PID `1973653`）。源站配置 `200`，v1 未鉴权 `401`、有效凭证 `200`，七源及六类无排名总榜通过；无签名播放 `403`。发布成功，未触发回滚。
+- [x] 公网静态验收：首页、JS、CSS 的 SHA-256 与制品一致；浏览器验证独立「热搜资源」标签、总榜先于七源、合并条目显示入选来源，复选后统一搜索按钮启用，提交后切回 PanSou 并发起搜索。
+- [x] 公网接口验收：七源均返回非空数据，总榜六类且无缺源、无排名；`mgtv` 与 `panhub` 返回 `400`；v1 缺失或错误凭证 `401`、有效凭证 `200`，响应 `Cache-Control: no-store`。现有播放入口无签名 `403`、有效签名 `302` 且含跳转地址。
+- [ ] 首次北京时间 04:00 定时采集及 JVE 消费方接入尚未实测；生产凭证留在服务端，本轮未分发。
+
+### 热搜资源长期统计
+
+- 用户确定取消每源 30 份的清理限制；保留每日北京时间 04:00 的采集频率，统计观测在榜天数。
+- [x] `server/hot-chart-store.mjs`：已移除清理，采集和现有查询口径不变。
+- [x] `scripts/hot-chart-history.mjs`：已实现单来源、单榜、按片名及可选年份的只读统计。
+- [x] `server/hot-chart-store.test.mjs`：已添加 35 天场景，覆盖历史清理、失败及缺榜、同名不同年份。
+- [x] `docs/jve-hot-charts-integration.md`：已更新永久留存、命令用法及统计口径。
+- [x] 本地验收：29 项服务端测试和 `git diff --check` 通过，确认第 31 份之后仍保留最早记录。
+- [x] Vultr 生产验收：仅发布留存模块和只读命令并重启 WDM，沿用原数据库和调度；重启前后均为 7 份快照、1,075 条记录，最早时间未变。爱奇艺真实样本统计、WDM 公网榜单及 JVE 消费接口均已通过。旧留存模块备份在 `/opt/web-disk-manager.hot-history-backup.kX2u3u`。未经明确同意不提交。
+- 维护：执行人每完成一个文件或验收项更新本节；隔离制品和生产验证为检查点。本轮只部署，未授权提交或推送。
+
 ## 文件定位
 
 - 约定：顶级标签「文件定位」，选择 123 挂载；工具区仅保留「更新索引」及查询框等筛选控件，未建库时「更新索引」负责首次建立。列表列为文件位置、容量、修改时间。
@@ -1590,6 +1613,9 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 已完成：`docs/文件定位-索引方案.md` 第 2、5、9 节更新数据模型、HTTP 契约与边界。
 - 已完成：前端构建及差异检查；隔离浏览器验证 26 组分页、改名文件搜索、展开完整路径及缺指纹计数；真实本机预览 `http://127.0.0.1:6191/` 验证旧快照仍可读。
 - 已完成：真实 SQLite `quick_check` 与 API 一致，99,561 / 99,561 个文件有指纹，5,546 组涉及 11,113 个文件，每组保留一份后多出的副本为 5,567 个。真实浏览器确认统计及展开最大组的 9 条路径；未提交、未部署。
+- 已完成：本地独立提交 `831af76`，并行热搜、Emby 改动未纳入。隔离构建完成，生产后端按现网基线叠加查重路由。
+- 已完成：Vultr 发布。较旧的生产快照以 1.9 MB 增量在私有暂存目录重建，逻辑 SHA-256 与本机新快照一致，SQLite 完整性通过；无需重扫，未修改 `.env`，未触发回滚。备份 `/opt/web-disk-manager.dupes-backup.ZVnHYaO7`，PM2 PID `2014356`。
+- 已完成：源站及公网验收。未授权查重返回 `401`；浏览器解锁后可展开最大组的 9 条路径。99,561 个文件指纹全覆盖，5,546 组重复；既有目录容量和接口探针通过，公网首页与静态制品一致。未推送 Git 远端。
 
 ### 文件定位独立发布
 
@@ -1605,8 +1631,215 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 已完成：隔离重建 `482256f`，前端 JS、CSS 的 SHA-256 均与线上活动资产一致。
 - 已完成：鉴权提交 `953380f`；隔离前端制品已验证，后端补丁可无冲突叠加至生产副本。
 - 已完成：本机与生产 `/123pan` 同挂载 ID、配置指纹且无嵌套挂载；入口地址不同，只在发布快照副本重绑定索引域。
-- 进行中：`server/index.mjs` 已增加独立强制校验开关；现网 PM2 沿用原环境模式，避免改变既有缓存、热榜与 Feral 行为。
+- 已完成：`server/index.mjs` 已增加独立强制校验开关，本地提交 `a9af335`；现网 PM2 沿用原环境模式，避免改变既有缓存、热榜与 Feral 行为。
 - 已完成：`.env.example` 登记 `FILE_LOCATION_REQUIRE_ACCESS=1` 的使用条件。
 - 已完成：索引方案登记独立强制校验开关及其会话行为。
 - 已完成：`server/file-location.test.mjs` 增加非 production 模式强制签发 Secure Cookie 的回归断言。
-- 未开始：生产备份与切换、快照副本对接和线上验收。
+- 已完成：快照副本通过 SQLite 完整性检查，原发布时间未变，101,788 条记录、2,267 个目录、无孤立索引域。
+- 已完成：隔离制品在 Vultr 通过 SHA-256 和 Node 语法检查。仅切换文件定位后端、首页资产及快照，保留原环境模式和已有模块；备份 `/opt/web-disk-manager.file-location-backup.533nL9Pj`，PM2 新进程 `2004327`，未触发回滚。
+- 已完成：源站确认未验证不可读写、验证会话为 Secure Cookie、快照未重扫，现有配置、挂载、热搜和无签名播放探针的状态码未变。
+- 已完成：公网首页和两份资产哈希一致；浏览器确认弹框及解锁、末级目录 1,961 个、全部条目 101,788 个，两个视图均显示容量（`/123pan/HLS` 为 35.9 GB）。未推送 Git 远端。
+
+### 文件定位生产快照恢复
+
+- 已完成：线上解锁后 `/123pan` 无目录；通过 OpenList 历史配置和生产 SQLite 核对，两份历史快照与当前挂载仅 `AccessToken` 不同，应用凭据、授权模式和根目录 `0` 一致。
+- 已完成：生产库备份 `/opt/web-disk-manager.locator-recovery.6_z_q1v4/before.sqlite`。事务复制最新快照至当前索引域，保留历史快照和原快照时间；SQLite 完整性通过，未重启、未扫盘、未改配置。
+- 已完成：公网未解锁请求返回 `401`；解锁后验证末级目录 1,989 个、全部条目 101,954 条、重复文件 5,546 组。
+- 维护：执行者每完成一份文件立即更新此节；验证与独立发布结束为提交检查点，未经授权不提交。
+- 已完成：`server/file-location-scope.mjs`，仅对具备明确根目录及应用凭据的 123 Open 开放平台模式忽略 `AccessToken`；新指纹标记 `v2:`。
+- 已完成：`server/index.mjs` 接入 `fileLocationScopeId`，查询和自动刷新复用同一个索引键。
+- 已完成：`server/file-location-scope.test.mjs`，覆盖换令牌、账号及目录隔离、其他配置与旧键回退。
+- 已完成：`docs/文件定位-索引方案.md` 记录新键及受限迁移；本地索引键与文件定位 8 项测试通过。
+- 已完成：只在生产基线上叠加索引键模块和接线；生产 Node 验证 3 项通过。SQLite 备份至 `/opt/web-disk-manager.locator-v2.dc85uZcy/before.sqlite`，旧后端同目录 `before-index.mjs`，保留旧键和原索引时间，未重扫。
+- 已完成：WDM 重启后公网首页 `200`、未解锁 `401`、解锁后末级目录 1,989 个、全部条目 101,954 条、重复 5,546 组。SQLite 完整性通过，未发布前端或其他模块，未提交 Git。
+
+## Emby 分类管理
+
+- 维护：执行者每完成一个文件立即更新此节；验证完成为提交检查点，未经授权不提交、不部署。
+- 约定：入口紧跟「Emby 控制面板」。左栏浏览分类并选择作品目录，点击名称查看现有分类，勾选进入批量复制且清空右侧选择。右栏取消已有分类时弹框，确认后仍需工具栏「确定」才执行。
+- 约定：沿用同名作品目录和相对路径；操作仅涉及 `.strm`，保留源和其他文件。同名目标文件不覆盖，部分存在时可补齐。
+- 已完成：`server/emby-categories.mjs`，目录查询、复制和删除；优先 `/Emby-cos`，兼容 `/cos/Emby`，可用 `EMBY_CATEGORIES_ROOT` 指定。
+- 已完成：`server/index.mjs`，注册分类路由。
+- 已完成：`server/emby-categories.test.mjs`，覆盖浏览、批量复制、不覆盖、定向删除和并发变更保护。
+- 已完成：`src/components/EmbyCategories.tsx`，双栏、批量选择、页面内取消分类确认及结果反馈。
+- 已完成：`src/App.tsx`，分类入口紧跟控制面板。
+- 已完成：前端构建、后端语法检查及 4 项模拟 OpenList 测试；模拟数据浏览器验收通过：已有分类自动勾选、取消弹窗、确认后暂存、提交后显示删除结果、进入批量清空目标。
+- 未开始：真实 COS 写入验收和生产发布；本次无真实 COS 写入、无提交、无部署。
+- 本地修复：`6189` 旧 Node 实例未注册新路由，将 API 请求回退到前端 HTML。分类页已补充非 JSON 响应提示；重建前端并重启本地测试后端，浏览器显示 9 个真实分类，接口只读核验「剧集」下有 31 个作品目录。
+- 左栏 STRM 展示：`server/emby-categories.mjs` 已补当前目录的 `strmFiles`；`src/components/EmbyCategories.tsx` 已显示在文件夹之后，仅浏览不勾选；`server/emby-categories.test.mjs` 已加当前层和扩展名过滤覆盖。构建及 5 项测试通过；本地 `6189` 浏览器只读验证「人世间」显示 58 个 STRM 文件，无文件级复选框。
+
+### 123 电影目录整理与播放缓存刷新
+
+- 维护：执行者按阶段更新本节；目录核对和线上播放复测为检查点，不提交代码。
+- 已确认：用户授权移动 `/123pan/movie` 根层的 22 个文件和刷新线上播放缓存。每个文件移到去掉扩展名的同名目录，不改原文件名。
+- 已验证试移及回滚：旧路径缓存导致 CDN 403，新位置新取 URL 返回 206；回滚后原入口恢复 206。
+- 已完成：盘点并匹配 22 个原文件、9 条现有 fileID 播放入口；生产缓存盘点有 2 条指向旧电影位置。
+- 已完成：Vultr SQLite 备份 `/root/wdm-movie-cache-backup.hZ312f/playback.sqlite`，通过完整性检查。
+- 已完成：同盘移动并逐个核验 22 个文件；根层仅 22 个同名子目录，无散放文件。样本新路径 CDN Range 206。
+- 已完成：按受影响的 fileID 清理 2 条旧直链，仅重启 Vultr WDM。现有 9 条 Emby 电影入口均 302 到新路径且 CDN Range 206，9 条新缓存均落盘；其他有效直链及片长记录无缺失，未修改 STRM、未重启 Emby 或 OpenList。
+
+## 阿里云 Jellyfin 并行试装
+
+- 维护：由执行者在每个配置文件落盘或验证阶段结束后立即更新本节。部署和隔离验证为检查点，未经明确同意不提交。
+- 已确认：阿里云并行部署，拟用 `127.0.0.1:5277`，不替换 ai-emby，不变更生产反代或开放公网。外网镜像及元数据源借助 Vultr，不代理 123 云盘播放流量。
+- 已完成：阿里云 Docker 可用，`5277` 空闲，约 26 GB 可用空间，COS 媒体挂载可见。
+- 已完成：阿里云已准备独立 `/opt/jellyfin/config` 和 `/opt/jellyfin/cache`，容器拟用 `10001:10001`。
+- 已完成：独立样本目录 `/opt/jellyfin/samples` 内两份只读 STRM，分别为《空军一号》和《庆余年》S02E01；内容与 COS 原件一致，均指向 WDM 的 `fileId` 播放入口。COS 原件未修改。
+- 已确认：Vultr SSH 握手不稳定，用户同意网络可行时从 GHCR 直拉镜像；不因镜像直拉变更公网入口或播放流量路线。
+- 已完成：阿里云从 GHCR 直拉并校验官方镜像 `sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771`，Jellyfin `12.4.0` 已在独立 bridge 启动，不发布 Docker 端口，样本挂载为只读。
+- 已完成：阿里云已安装 `jellyfin-preview-proxy.service` 和 `jellyfin-preview-proxy.socket`，单元校验通过，监听仅 `127.0.0.1:5277`，待容器启动后验证转发。
+- 已完成：独立 Docker 网络 `jellyfin-preview`，子网 `172.30.77.0/28`；部署前现有 ai-emby 的公开系统信息接口返回 200。
+- 已验证：阿里云直连 `image.tmdb.org` 收到 HTTP 响应，但 TMDB API、TVDB API 及 TVDB 图片域名超时；元数据中转仍未配置。
+- 已验证：Vultr 恢复过一次 SSH 连接并收到 TMDB、TVDB API 的 HTTP 响应；已尝试在 Vultr 预拉官方镜像作为直拉过慢的备用路径，尚未向阿里云导入。
+- 已完成：`/opt/jellyfin/jellyfin-preview-bootstrap.sh` 按摘要启动限额容器；临时单元在初始化期间遇到 503 结束，随后回环复验 `/health` 返回 `Healthy`，公开系统信息接口正常。
+- 已完成：通过本机 SSH 隧道验证 `/web/index.html` 返回 200，安装向导待初始化。阿里云仅监听 `127.0.0.1:5277`，现有 ai-emby 的系统信息接口仍返回 200。
+- 已完成：安装向导已完成，样本电影库和剧集库已登记。
+- 已验证：试播期间 `ffprobe` 触发 Jellyfin 容器 512 MiB 内存上限，内核终止 Jellyfin 并自动重启。在线调整当前容器至 768 MiB 内存、1280 MiB 内存与 swap 合计；两条样本的 CDN Range 均返回 206，容器内逐条媒体探测均成功，健康检查正常且重启次数未增加。重建容器时需沿用新限额。
+- 未开始：客户端实际播放、拖动与流量去向复验，以及刮削中转。未提交。
+- 已完成：`/opt/jellyfin/jellyfin-preview-mount-cos.sh` 重建试装容器，将现有 COS `/srv/emby-cos` 只读映射到 `/media-cos`。保留原配置、缓存、`/media` 样本和现行资源限额；旧容器 `jellyfin-before-cos` 停止并留作回退，未登记 COS 全库或触发全库扫描。
+- 已验证：容器能列出 9 个 COS 分类并打开一条 `.strm` 读取，Docker 确认挂载只读；Jellyfin `/health` 返回 `Healthy`，本机 SSH 隧道网页返回 200，原 ai-emby 返回 200。未验证宿主机重启后 COS 挂载顺序。
+- 已结案：用户裁定当前 Jellyfin 方案不可行，授权完全卸载。阿里云已删除 `jellyfin` 和 `jellyfin-before-cos` 容器、官方镜像及其镜像层、`jellyfin-preview` 网络、`/opt/jellyfin` 配置与数据、专用 systemd 入口；本机隧道和临时部署文件已清理。Vultr 无 Jellyfin 容器或镜像。复验阿里云 `5277` 无监听，现有 ai-emby、OpenList 均返回 200，COS 挂载保留。未提交。
+
+## STRM 从 COS 迁往阿里云
+
+- 维护：执行者逐文件落盘后更新本节。数据校验、生产切换与播放验收分别记录；未经明确同意不提交。
+- 约定：宿主数据目录 `/home/admin/strm`，WDM 专用挂载 `/Emby-strm`；尽量保持生产容器原 `/media/emby-cos` 路径，`/media/emby-cdn` 不变。源端 COS 保留用于回滚，现有 STRM 的签名 URL 不改。
+- 已完成：生产只读盘点，`ai-emby` 通过 `rprivate` 挂载 `/srv`，原 STRM 库从 `/srv/emby-cos` 读取；阿里云备用 OpenList 与主站挂载列表不同。
+- 已完成：阿里云数据复制，`rclone check --download` 全量校验 1,409 个 STRM、0 差异，归属 `admin:admin`。57 个 OpenList `.openlist` 不作为媒体数据迁移；COS 原件未改。
+- 已完成：`server/strm-storage.mjs`，校验专用 SFTP 挂载的目标主机和根目录，拒绝子挂载和非法目标路径。
+- 已完成：`server/index.mjs`，生成、目标浏览、分类统一通过专用挂载校验；SFTP 视频 MD5 扫描跳过该挂载，媒体挂载状态查询精确匹配挂载点，控制面板不再允许重启退役的 STRM rclone 单元。
+- 已完成：`server/emby-categories.mjs`，移除旧 COS 自动探测及分类单独配置。
+- 已完成：`server/emby-categories.test.mjs`，分类回归夹具切到 `/Emby-strm`。
+- 已完成：`src/features/fs/api.ts`，添加专用目标查询。
+- 已完成：`src/components/StrmManager.tsx`，目标列表只浏览阿里云挂载，保留多目录选择并明确展示配置错误。
+- 已完成：`src/components/EmbyCategories.tsx`，分类界面显示新的挂载名称。
+- 已完成：`src/components/EmbyManager.tsx`，说明更新为媒体挂载状态，目录示例与生产容器一致。
+- 已完成：`server/strm-storage.test.mjs`，覆盖非法目标路径、错误驱动、错误目录、错误主机及挂载覆盖。
+- 已完成：续做核对，生产仍读 COS；本地构建、后端语法、7 项测试和补丁格式校验通过。
+- 用户已确认继续执行生产切换。已完成：补齐六个空分类，九个顶层分类一致。阿里云已启用持久绑定挂载 `srv-emby\x2dcos.mount`（`/home/admin/strm` → `/srv/emby-cos`），Docker 增加挂载依赖；原 `rclone-emby.service` 已停止并禁用但保留。
+- 已完成：仅重启 `ai-emby`，容器 `/media/emby-cos` 与宿主目录实测设备号和 inode 一致（`65027:556384`）；容器健康、公开信息接口 200，原 `/media/emby-cdn` 独立挂载不变。COS 未删除。
+- 已完成：容器读到 1,409 个 STRM；电影、剧集各一份与宿主 SHA-256 一致，两条原签名 URL 均一次跳转后返回 Range 206；公网 Emby 200，数据库容器未重启，没有触发重扫。systemd 单元校验通过，未实际重启宿主机。
+- 用户已明确无需加固管理入口，授权 WDM 生成和分类一起上线。保持现有登录策略；新 SFTP 账户使用隔离目录和来源限制，仅对 `/Emby-strm` 隐去管理列表中的连接配置，不改其他挂载行为。
+- 已完成：`server/index.mjs` 对 `/Emby-strm` 隐去 `addition`；进行中：隔离账户、主 OpenList 挂载、WDM 发布和验收。
+- 已完成：阿里云 `wdm-strm` 账户仅允许 Vultr 的专用密钥，通过 SFTP chroot 访问同一个 `/home/admin/strm`；隔离绑定已持久化。从 Vultr 按固定主机公钥验证登录和九个分类。
+- 已完成：仅将 STRM 后端补丁与两个模块发布到 Vultr，旧 COS 目标已返回 400；待新挂载时 API 返回明确的 503。备份 `/opt/web-disk-manager.strm-storage-backup.VnFxNP`，旧前端入口暂留。
+- 已完成：主 OpenList 新挂载 ID 15，`/Emby-strm` 为 `work`，读到九个分类；WDM 返回空连接配置，未返回新密钥。
+- 已验证：真实 123 源目录生成一份 STRM，实际写入阿里云；分类复制、匹配通过。`server/emby-categories.mjs` 已修正真实 OpenList 删除参数为 `dir`，待上线复验。
+- 已完成：`server/index.mjs` 加入仅回读同源 STRM 签名代理的内容校验；删除接口夹具已补参数断言。
+- 已完成：`server/emby-categories.mjs` 对同名且同尺寸的 STRM 比较内容摘要后才匹配或删除，复制不增加内容回读。
+- 已完成：`server/emby-categories.test.mjs` 覆盖同尺寸异内容及 OpenList 删除契约；7 项测试通过。修正后端已发，线上回读匹配、定向删除、保留源、清理临时分类均通过。
+- 已完成：Vultr 前端入口原子切换至 `index-CeiRiG96.js`；公网浏览器实测生成与分类两页均列出 `/Emby-strm` 的九个分类。公网接口拒绝旧 COS 目标、不返回新连接配置；阿里云 Emby 未再次重启，仍健康且读到 1,409 个 STRM，没有测试残留。COS 原件保留，未提交。
+- 项目资产：用户确认归档；已完成 [STRM 阿里云本地存储](docs/strm-aliyun-storage.md)，§1 拓扑、§2 配置、§3 验收及巡检、§4 回滚；已更新 [Emby 知识库](docs/emby-knowledge-base.md) §0 索引和 §3 写入路径说明。未提交。
+
+### 阿里云 STRM 全量直链刷新
+
+- 已完成：核对上轮生产验链记录，`/home/admin/strm` 的 1,410 条固定播放入口全部通过单字节读取；该轮不保证所有直链重新签发。
+- 约定：本轮按用户要求重新签发全部 fileID 对应的 123 CDN 直链；仅在 Range 206 确认后更新 Vultr 播放缓存，保留 STRM 文件与片长数据。
+- 已完成：独立进程试签 12 条，Vultr 取链、阿里云单字节验证，12/12 返回 Range 206；试跑未写生产缓存。
+- 已完成：全量签发 1,410 条，重查生产目录与签名清单一致。
+- 已完成：阿里云全量验证，首轮通过 1,406 条，4 条临时 403 在单独复测时全部通过；最终 1,410/1,410 返回单字节 Range 206。
+- 已完成：生产 SQLite 备份 `/root/wdm-strm-refresh-20261208/pre-refresh.sqlite`，`quick_check` 通过；事务写入并逐条回读 1,410/1,410，零并发跳过。
+- 用户确认：写入并回读成功后，仅重启 Vultr 的 WDM 以切换内存缓存；不重启 Emby 或 OpenList。
+- 已完成：仅重启 WDM，公网首页恢复 HTTP 200；抽查 12 个公网播放入口，均返回 302 且目标与生产已更新的缓存完全一致。不改 STRM，不触发 Emby 重扫。
+- 维护：执行者按生产步骤更新本节；小批和全量回读为检查点，不提交代码。
+
+### 项目资产：追新归档超时告警
+
+- 已登记：任一追新任务从 Transmission 确认下载完成起，超过 2 天（48 小时）仍无生产归档回执，必须通过阿里云邮件推送（DirectMail）通知项目负责人。以生产归档台账为准，不以 WDM 目录列表或缓存判定；已归档但未清理不属于此告警。
+- 实现时复用已有 DirectMail 发信配置，收件人从配置读取；邮件至少包含剧名、集数或种子 ID、下载完成时间和未归档时长。告警只通知，不触发重跑或删除。
+- 状态：需求已登记；未实现监控，未部署或启用定时器，未发信。后续由执行者在本节更新实现和验收结果；仅在用户明确同意后提交。
+
+### T-9 WDM 本地持久化（§6.19）
+
+- 执行者逐文件更新本节；本地合成测试通过为交付检查点，不提交。MDO 与联合清单由协调人维护。
+- CLI：`--state-dir <绝对新路径> --crash-after-link` 首次启动并注入中断；`--state-dir <同路径> --resume` 恢复；不带状态参数仍创建临时目录。仅回环、仅合成。
+- 已完成：`scripts/mdo-t9-strm-local-state.mjs`，校验并复用私有 SQLite、目标、签名材料和令牌。
+- 已完成：`scripts/mdo-t9-strm-local.mjs`，接入 CLI；仅合成首次启动可在精确目标硬链接成功后触发 `SIGKILL`。
+- 已完成：`scripts/mdo-t9-local-persistence.test.mjs`，验证中断时同一 inode 及未落成功账，重启 GET 为 `recovered`，重放不新增、不重新请求播放源；拒绝非法状态。
+- 验证：隔离环境复跑 T-9、T-8、播放缓存与存储 75/75 通过。未改生产入口、MDO 或联合文档；未部署、访问真实服务或提交。
+
+### DMIT aMule 网页管理
+
+- 约定：允许 ED2K 独立目录落盘；123 CDN 中转仍不落盘、不改配置。用户授权启用 Web 和对公网开放 `8443/TCP`；公网入口须使用可信 HTTPS 和登录验证，原生管理端口不得对公网开放。用户授权 `80/TCP` 仅用于自动签发及续期 IP 证书，不提供登录页。
+- 已完成：通过 Vultr 管理跳板定向安装 Debian aMule 2.3.3 及必要依赖；GRUB 未处理、未重启。
+- 已完成：安装 DMIT 私有服务定义 `/etc/systemd/system/dmit-amule.service`，启动前设置专用防火墙表，未启用。
+- 已完成：独立账户、下载目录和 `/var/lib/dmit-amule/.aMule/amule.conf`；主机侧生成并私存管理口令。
+- 已完成：私有 Web 已启动并设置开机自启；正确口令可进后台，错误口令留在登录页；公网实测原生 `4711/TCP` 和 `4712/TCP` 均不可达。ED2K 已连接，显示 LowID；未实测文件下载。
+- 已完成：双重校验并安装官方 Caddy 2.11.9 二进制 `/usr/local/bin/dmit-amule-caddy`。
+- 已完成：安装并检查 `/etc/dmit-amule-https/Caddyfile`，HTTP 只响应证书挑战，HTTPS 代理另设登录。
+- 已完成：安装并启动独立 `/etc/systemd/system/dmit-amule-https.service`；代理只用 TCP。
+- 已完成：Let's Encrypt 可信 IP 证书签发，Caddy 自动续期；公网 `8443` 证书校验通过，未登录返回 `401`。从 Vultr 公网侧完成代理登录及 aMule 登录，看到下载后台。`80` 非挑战请求返回 `404`，没有新增 `443` 或 UDP 监听；两个服务均已设开机自启。
+- 维护：执行者逐文件更新本节；私网登录验证和公网 HTTPS 验证各为检查点，未经同意不提交。
+
+### aMule 迁移至阿里云香港
+
+- 已完成：确认 SSH 指纹并核实目标 `47.242.141.241` 属于 `cn-hongkong`；DMIT 初检无下载文件和未完成任务。
+- 约定：新节点采用独立 `hk-amule` 服务与目录，沿用登录口令；`8443/TCP` 为可信 HTTPS，`80/TCP` 仅供证书验证。新站验收前保留旧站，DMIT SSH 与 123 CDN 中转不动。
+- 已完成：香港 Debian 12 安装 aMule 2.3.3；依赖解析同时升级 `libpcre2-8-0`，未重启。
+- 已完成：香港下载账户、目录、`amule.conf` 和旧 Web 口令迁移，EC 口令独立生成。
+- 已完成：`hk-amule.service` 启动并设自启；回环返回登录表单，专用防火墙已保护原生端口。
+- 已完成：从官方发行源校验并安装 `/usr/local/bin/hk-amule-caddy`。
+- 已完成：`/etc/hk-amule-https/Caddyfile` 通过解析，公网标识 `47.242.141.241`、监听 ECS 内网网卡地址。
+- 已完成：`hk-amule-https.service` 已启动及设自启；`80` 公网返回 `404`，Let's Encrypt IP 证书签发成功。指定默认 SNI 后，在主机内使用公网 IP 校验证书通过，匿名返回 `401`，沿用口令完成两层登录并进入下载后台。
+- 已完成：用户放行 ECS `i-j6cakhdcfqct1ppraqnu` 的 `8443/TCP`，从公网验收证书、`401`、双层登录和下载后台通过；`80` 返回 `404`。
+- 已完成：DMIT 卸载前复核，下载目录和暂存目录均为空，并记录 SSH 配置校验和。
+- 已完成：停用 DMIT 两个专用服务，停机后再次核对目录为空，定向卸载 aMule 及五项专用依赖。
+- 已完成：删除 DMIT 的服务定义、专用代理及证书状态、口令文件、下载目录、账户和防火墙表。复验无相关软件包、进程或端口残留，旧 `80/8443` 公网拒绝连接，香港入口仍通过 TLS 校验。
+- 已完成：Vultr 到 DMIT 的 SSH 登录正常，SSH 和 123 CDN 中转相关配置的校验和保持不变；未发起 CDN 请求、未处理 GRUB、未重启。
+- 维护：执行者逐件更新；公网登录成功及旧站卸载复验后交付，不自动提交。
+
+### WDM 阿里云香港文件挂载
+
+- 已完成：香港节点仅卸载 `baidunetdisk` 4.11.5，未自动清理共享依赖；复验 `hk-amule` 和 `hk-amule-https` 均正常。
+- 已完成：Vultr 到香港 SSH `22/TCP` 可达；生产 OpenList 支持 SFTP，现有 `/115`、`/baidu` 挂载状态正常，均未修改。
+- 已完成：修复 WDM 公网匿名可见挂载配置的问题；生产 Nginx 站点启用 HTTPS 登录、HTTP 308 和 `3001` 公网网卡入站拒绝。公网匿名首页及挂载 API 返回 `401`，已授权首页 `200`；STRM 仍按签名校验，热榜保留原 Bearer 鉴权。
+- 已完成：香港 SFTP 专用账户 `wdm-hk-transfer`、`/etc/ssh/sshd_config.d/90-wdm-hk-transfer.conf`、`/srv/wdm-hk/incoming`；仅限 Vultr 使用专用密钥，禁用密码、shell 及转发。Vultr 按固定香港 SSH 指纹实测登录与列目录正常。
+- 已完成：OpenList `/aliyun-hk` 挂载 ID 16、状态 `work`。通过公网 WDM 登录上传并列出 36 字节测试文件，香港本机核对内容一致，再经 WDM 删除并复核零残留。香港 aMule 及 SSH 正常；未从 `/115` 发起测试。
+- 待办：此前匿名管理接口可能暴露了旧挂载凭据；建议逐项轮换，未经授权未变更既有挂载。
+- 维护：执行者逐项更新；匿名访问拦截及 SFTP 小文件读写通过后交付，不自动提交。
+
+### 115 到香港直拉
+
+- 已完成：只解析 `/115/云下载` 中指定的 S03E02 文件（5,599,381,853 字节），取得预期 SHA-1；香港接收目录空间充足。
+- 已完成：香港对该直链发起限量 Range 测试，HTTP `403`；对照使用同一链接和请求头，香港与 Vultr 均为 `403`，链接标注未过期。没有证据表明是香港出口单独被拒。
+- 已复核：原 Vultr 复制任务不在活动队列，历史记录为 `context canceled`；香港保留 4,653,056 字节的不完整文件，未修改。
+- 已完成：香港通过独立 `tv` 客户端扫码，115 返回状态 `2`；已在香港兑换会话，凭据只在服务器私有运行目录，扫码临时状态已删除。未修改生产 Web 授权。
+- 已完成：香港隔离 OpenList 仅监听 `127.0.0.1:15244`，用当地授权解析指定文件，1 MiB Range 返回 `206` 且读取长度正确。未改 Vultr 的生产挂载。
+- 已完成：香港直接从 115 CDN 下载指定文件，Vultr 未承载文件数据。发布服务核对 5,599,381,853 字节和 SHA-1 后原子发布；WDM 刷新 `/aliyun-hk` 复验大小一致。旧 4,653,056 字节残件保留在 `/srv/wdm-hk/.direct-115-s03e02/previous-incomplete`。
+- 已完成：临时 OpenList 和发布服务均退出；临时授权文件、数据库、工具目录和本机扫码图片已清理，香港回环 `15244` 无监听，aMule 和 SSH 仍正常。此为单次直拉，WDM 的常规复制路由未变更。
+- 维护：执行者逐项更新；直拉文件大小与 SHA-1 验证通过后交付，不自动提交。
+
+### WDM 到香港的复制与移动
+
+- 已确认需求：所有网盘来源，凡从 WDM 发起复制或移动到 `/aliyun-hk` 或其子目录，文件数据不得经过 Vultr；失败或来源尚未接入都不得回退到 Vultr。其他目的地及现有播放链路不在改造范围。
+- 已确认执行方案：Vultr 仅派发任务和读取状态，香港负责直拉、暂存、校验与发布。移动仅在整批目标文件校验并发布成功、核对源文件未变化后，才在香港发起源端移除；删除失败单独报告，不撤销已经验证的香港副本。
+- 已完成：`docs/wdm-hk-transfer-implementation.md` §1 共同契约、§2 香港任务、§3 WDM 任务、§4 检查点、§5 上线前提。
+- 本地已完成：`server/index.mjs`（主站路由、取消、阻止 rclone 接收香港目标）、`src/types.ts`（任务状态）、`src/features/fs/api.ts`（取消接口）、`src/components/Panel.tsx`（双栏进度、取消、显示未删除源）；生产构建通过。
+- 本地已完成：`server/hk-transfer-client.mjs`（回环请求、路径、稳定失败原因）及 `server/hk-transfer-client.test.mjs`（7 项通过）。
+- 本地已完成：`server/hk-transfer-routing.test.mjs`（3 项通过；只使用模拟服务，验证不回退）。
+- 本地已完成：`server/hk-transfer-worker.mjs`（香港暂存、校验和发布）及 `server/hk-transfer-worker.test.mjs`（16 项通过，包括 SHA-1 与合成移动保护）。真实 OpenList 适配器只支持复制；无按版本安全删除能力时不传输、不删除。
+- 本地已完成：`scripts/install-hk-openlist.mjs`（隔离暂存、SHA-256 后发布）、`scripts/install-hk-openlist.test.mjs`（5 项通过，连同香港传输回归共 31 项）、交接稿 §6（二进制安装、启动与清理顺序）。
+- 香港已完成（用户批准仅部署安装脚本）：`/usr/local/lib/wdm-hk-tools/install-hk-openlist.mjs`，同目录私有 Node.js `v22.24.0`。远程 5 项合成验收通过，测试目录已清理；未安装实际 OpenList、未启动服务、未切换 WDM 路由。
+- 香港已完成：用户批准对齐环境、逐网盘验收后切 WDM。两端均为 Debian 12 x86_64；香港私有工具链已对齐 Vultr Node.js `24.22.1`、npm `11.19.1`，OpenList `v4.2.10`（构建 `7c26f10`）已核对 SHA-256 后安装。执行端文件位于 `/usr/local/lib/wdm-hk-executor`，香港 Linux 非 root 合成测试 16 项通过。
+- 香港已完成：`scripts/wdm-hk-openlist.service` 已部署并启用，独立用户和数据库，`127.0.0.1:5244/ping` 通过。新库仅有 guest，已在隔离库初始化独立管理员，未触碰 Vultr 数据库。
+- 香港已完成：`scripts/wdm-hk-transfer-worker.service` 已部署并启用，`127.0.0.1:3071`；使用共同 bind mount 修复原子发布，真实香港 OpenList 的 `/wdm-health` 合成来源经执行端落盘 24 字节通过。未使用实盘凭据。
+- 控制面已完成：`scripts/91-wdm-hk-control.conf` 部署到香港；`scripts/wdm-hk-control.service` 部署到 Vultr。仅 Vultr 专用账号可转发香港 `127.0.0.1:3071`；匿名 401、有效令牌查询未知任务 404、OpenList `5244` 转发被拒。
+- 复制验收完成：`/115` 香港独立 TV 授权，任务 `945026c8-1084-4251-a638-6969c4b214ab` 落盘 5,599,381,853 字节，香港独立复核 SHA-1 匹配；观测到香港 OpenList 的外部 HTTPS 连接，未观测到 Vultr。未改生产 115 挂载。
+- 用户确认：其它来源全部验收通过后才切 WDM 生产路由。`scripts/wdm-hk-source-acceptance.mjs` 已部署；`/cos`、`/r2`、`/feral` 香港出站读取、完整复制、落盘大小复核均通过（155、9,777、252 字节，无源端哈希）。
+- 复制验收完成：`/Emby-strm` 原密钥仅限 Vultr；`scripts/69-wdm-strm-hk-readonly.conf` 已在源站部署香港专用只读密钥，原 Vultr 规则不变。香港直连 `139.196.121.33:22`、Range 及完整 124 字节落盘通过。
+- 百度复制验收完成：使用用户独立 OAuth，修正香港刷新地址为 `https://api.oplist.org/baiduyun/renewapi` 后目录刷新通过，香港 Range `206` 和完整 57,470 字节落盘通过；无源端哈希，复核大小。Vultr 百度挂载未改。
+- 夸克复制验收完成：香港独立会话，`/p/` Range `206`、香港 OpenList 外部 HTTPS 连接及完整 248,789 字节落盘通过；无源端哈希，复核大小。样本已清理，Vultr 夸克挂载未改。
+- 暂停：用户确认目前没有香港独立的 123 开放平台凭据，选择不共用 `.env` 中现有凭据。`/123pan` 未接入香港；待获得独立 `ClientID` / `ClientSecret` 后继续验收。
+- 已发布：应用户最新确认，`/115`、`/cos`、`/r2`、`/feral`、`/Emby-strm`、`/baidu`、`/quark` 到 `/aliyun-hk` 及子目录的复制由香港直拉。Vultr 仅更新 WDM 后端香港路由和控制客户端，保留前端和其他处理逻辑；私有回滚备份在 `/opt/web-disk-manager/.hk-release-20261212`。没有提交。
+- 已验证：香港专用套件 27 项通过。生产 WDM 派发 COS 实际复制（任务 `309c7646-45c8-4fd4-9d03-97c764bdab16`，155 字节），香港落盘核对后已清理验收副本。123 到香港返回 409，替代 rclone 入口返回 400，不回退；移动在香港拒绝无按版本删除能力的来源。香港目录列表正常，公网未登录仍为 401。
+- 维护：执行者逐项更新；直拉和移动失败保护验证通过后作为交付检查点，未经明确同意不提交。
+
+### 香港公網分享連結
+
+- 已確認：新增僅供 `/aliyun-hk` 的單檔分享按鈕，連結使用 `https://47.242.141.241:8443`，持有人免登入，24 小時到期；檔案流量不經 Vultr。既有 123 直鏈與 aMule 登入不變。
+- 已完成：`server/hk-file-share.mjs`、`server/hk-file-share.test.mjs`、`server/index.mjs`（WDM 簽發 `POST /api/fs/hk-share`，沿用站點登入）、`src/features/fs/api.ts`（獨立 mutation）、`src/components/Panel.tsx`（僅香港顯示，單檔可用，提示到期時間）。
+- 維護：執行者逐檔更新；簽發、逾期、路徑限制和直接下載通過後為交付檢查點；未獲明確同意不提交。
+- 驗證完成：香港 Linux 6 項皆通過（含符號連結），WDM 建置通過，既有香港複製路由 4 項通過。已重建生產前端基線 `index-CeiRiG96.js`，不夾帶未發布的複製進度介面。已寫入獨立唯讀服務 `scripts/wdm-hk-file-share.service`；進行中：香港入口與最小 WDM 生產補丁。
+- 已上線：香港 `wdm-hk-file-share.service` 只在 `127.0.0.1:3082` 讀檔，`scripts/wdm-hk-file-share.caddy` 只代理 `/hk-share/*`。Vultr 簽發 API 已發布，前端已原子切換至 `index-4G66MKa3.js`。
+- 生產驗收完成：24 小時效期、中文附件名、免登入完整下載與 Range、篡改和未簽名拒絕；WDM 匿名簽發及 aMule 首頁仍回 401 並保留登入提示，目錄和其他掛載不可簽發。服務日誌未見驗收用簽名 URL。瀏覽器以生產前端產物和模擬 API 確認：COS 不顯示按鈕，香港目錄不可用，香港單檔顯示分享對話框。樣本及重複的暫存密鑰已清理。
+- 回滾備份：香港 `/root/wdm-hk-share.0RfKHK/Caddyfile.before`、Vultr `/opt/web-disk-manager/.hk-share-stage.YpjjlN`。WDM `.env` 使用 `HK_FILE_SHARE_SECRET`、`HK_FILE_SHARE_ORIGIN`；香港 `/etc/wdm-hk-file-share.env` 使用配對簽名密鑰、`HK_FILE_SHARE_ROOT`、`HK_FILE_SHARE_PORT`。未提交。

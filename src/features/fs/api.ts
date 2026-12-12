@@ -238,13 +238,16 @@ export const api = createApi({
     // 移动/复制改为后端异步任务：立即返回 jobId，实际调用在后台跑（避免长请求被中间层掐断），
     // 前端轮询 getTransferJob 拿状态。
     startTransfer: builder.mutation<
-      { code: number; message: string; data?: { jobId: string } },
+      { code: number; message: string; data?: { jobId: string; route?: 'hk' } },
       { mode: 'copy' | 'move'; src_dir: string; dst_dir: string; names: string[] }
     >({
       query: (body) => ({ url: 'fs/transfer', method: 'POST', body }),
     }),
     getTransferJob: builder.query<{ code: number; message: string; data?: FsTransferJob }, string>({
       query: (id) => `fs/transfer/${id}`,
+    }),
+    cancelTransfer: builder.mutation<{ code: number; message: string; data?: FsTransferJob }, string>({
+      query: (id) => ({ url: `fs/transfer/${id}/cancel`, method: 'POST' }),
     }),
     newFile: builder.mutation<OpResult, { path: string }>({
       query: (body) => ({ url: 'fs/newfile', method: 'POST', body }),
@@ -325,6 +328,10 @@ export const api = createApi({
     // 后端按路径解析出 fileID 后调 123 开放平台取 CDN 直链
     generateDirectLink: builder.query<DirectLinkResponse, string>({
       query: (path) => ({ url: 'pan123/direct-link', params: { path } }),
+    }),
+
+    generateHkShare: builder.mutation<DirectLinkResponse & { data?: { url: string; expiresAt: string } }, string>({
+      query: (path) => ({ url: 'fs/hk-share', method: 'POST', body: { path } }),
     }),
 
     // ---- SFTP 挂载：SSH 到源服务器跑 md5sum ----
@@ -480,6 +487,9 @@ export const api = createApi({
     }),
 
     // ---- 123 盘 strm 管理系统 ----
+    strmTargets: builder.query<FsListResponse, string>({
+      query: (path) => ({ url: 'strm/targets', params: { path } }),
+    }),
     // 递归扫描源目录，列出所有视频文件（生成前预览）
     scanStrm: builder.mutation<StrmScanResponse, { dir: string }>({
       query: (body) => ({ url: 'strm/scan', method: 'POST', body }),
@@ -548,6 +558,7 @@ export const {
   useRemoveMutation,
   useStartTransferMutation,
   useLazyGetTransferJobQuery,
+  useCancelTransferMutation,
   useNewFileMutation,
   usePutFileMutation,
   useAdminStoragesQuery,
@@ -564,6 +575,7 @@ export const {
   useGetReuseJobQuery,
   useLazyGetReuseJobQuery,
   useLazyGenerateDirectLinkQuery,
+  useGenerateHkShareMutation,
   useSftpMd5Mutation,
   useStartFeralBatchMutation,
   useGetFeralBatchQuery,
@@ -591,6 +603,7 @@ export const {
   useTransferPan123ShareMutation,
   useCheckPan123ExistsMutation,
   useScanStrmMutation,
+  useStrmTargetsQuery,
   useGenerateStrmMutation,
   useLazyGetStrmJobQuery,
   useEmbyConfigQuery,

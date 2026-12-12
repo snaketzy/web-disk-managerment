@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import EmbyCategories from './components/EmbyCategories'
 import EmbyManager from './components/EmbyManager'
 import FileLocation from './components/FileLocation'
 import MountManager from './components/MountManager'
@@ -9,7 +10,7 @@ import TaskBar from './components/TaskBar'
 import { useGetConfigQuery } from './features/fs/api'
 import { PromptProvider } from './ui/PromptDialog'
 
-type View = 'resources' | 'files' | 'file-location' | 'mounts' | 'strm' | 'emby'
+type View = 'resources' | 'files' | 'file-location' | 'mounts' | 'strm' | 'emby' | 'emby-categories'
 
 /** 底部功能条（类似 Total Commander 的功能键按钮行） */
 const FN_KEYS: { key: string; label: string }[] = [
@@ -73,6 +74,12 @@ export default function App() {
             >
               Emby 控制面板
             </button>
+            <button
+              className={`tab${view === 'emby-categories' ? ' tab-active' : ''}`}
+              onClick={() => setView('emby-categories')}
+            >
+              Emby 分类管理
+            </button>
           </nav>
           <span className="app-hint">
             {config ? `OpenList: ${config.openlistUrl}${config.hasToken ? '' : '（未配置令牌）'}` : ''}
@@ -92,6 +99,8 @@ export default function App() {
             <MountManager />
           ) : view === 'strm' ? (
             <StrmManager />
+          ) : view === 'emby-categories' ? (
+            <EmbyCategories />
           ) : (
             <EmbyManager />
           )}

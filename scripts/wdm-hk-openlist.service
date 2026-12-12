@@ -1,0 +1,25 @@
+[Unit]
+Description=WDM Hong Kong isolated OpenList
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wdm-hk-openlist
+Group=wdm-hk-openlist
+WorkingDirectory=/var/lib/wdm-hk-openlist
+ExecStart=/usr/local/lib/wdm-hk-executor/openlist server --data /var/lib/wdm-hk-openlist
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wdm-hk-openlist
+IPAddressDeny=45.32.56.92/32
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

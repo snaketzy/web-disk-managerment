@@ -1,0 +1,20 @@
+[Unit]
+Description=JVE AI Emby invitation registration
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/node /opt/jve-emby-registration/jve-emby-registration.mjs serve
+LoadCredential=emby-api-key:/etc/jve-emby-registration/emby-api-key
+DynamicUser=yes
+StateDirectory=jve-emby-registration
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

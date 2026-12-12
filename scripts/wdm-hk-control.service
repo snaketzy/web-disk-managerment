@@ -1,0 +1,14 @@
+[Unit]
+Description=WDM Hong Kong loopback control tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/wdm-hk-transfer.known_hosts -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o ConnectTimeout=10 -i /root/.ssh/wdm-hk-control -L 127.0.0.1:3071:127.0.0.1:3071 wdm-hk-control@47.242.141.241
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

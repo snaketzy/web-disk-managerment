@@ -110,3 +110,67 @@
 - [x] 新旧入口同网络对照：首页总耗时 61 ms / 6.43 s；公共 API 147 ms / 2.32 s；播放器脚本 135 ms / 4.35 s。新入口 HTTPS 校验通过，未登录管理接口返回 `401`。
 - [x] 浏览器验证新入口登录页完整显示：首次有内容绘制 348 ms，页面加载完成 812 ms。
 - [ ] 待用户用现有账号验证登录及实际播放；未切默认入口、未关闭或重定向旧域名。
+
+### JVE 邀请注册补丁
+
+仅 `https://emby.jve.asia/#register` 生效。复用 AI Emby 登录页；独立后端验码并调用现有用户管理 API，不改共享容器或旧域名。邀请码由服务器命令签发，默认一次有效。每份文件完成后更新本节；实现及验证完成后仅经用户明确同意才提交。
+
+- [x] `scripts/jve-emby-register.js`：登录页注册模式，成功后返回原登录表单。
+- [x] `scripts/jve-emby-registration.mjs`：SQLite 原子占用邀请码，调用 AI Emby 创建非管理员。
+- [x] `scripts/jve-emby-registration.service`：独立服务，凭据通过 systemd 加载。
+- [x] `scripts/jve-emby-nginx.conf`：仅新域名注入脚本，接口单独限流。
+- [x] 部署：阿里云 `jve-emby-registration.service` 自启，监听 `127.0.0.1:5182`；脚本位于 `/opt/jve-emby-registration/`，邀请码状态保存在 `/var/lib/jve-emby-registration/`，凭据仅存服务端。未替换或重启 AI Emby 容器。
+- [x] 验证：`nginx -t` 通过；浏览器直开 `#register` 可切回登录；同一码并发请求返回 `201` 和 `400`；新用户登录 `200` 且不是管理员；测试账号删除 `204`；旧域名未注入脚本。
+- 签发：在阿里云服务器以 root 执行 `node /opt/jve-emby-registration/jve-emby-registration.mjs issue 24`；撤销未使用码：同一脚本加 `revoke <编号>`。注册结果无法确认时，原码保持锁定；先查账号是否已创建，再决定是否补发。
+- 回滚：将 `/etc/nginx/conf.d/30-jve-emby.conf.pre-registration` 恢复为 `/etc/nginx/conf.d/30-jve-emby.conf`，运行 `nginx -t && systemctl reload nginx`，再运行 `systemctl disable --now jve-emby-registration`。已注册的 Emby 用户不受影响。
+
+#### 16 位分组输入
+
+固定为四组、每组四位；签发显示为 `XXXX-XXXX-XXXX-XXXX`，不区分字母大小写。上线前检查到没有仍有效的旧码，无需提供旧格式入口。执行者每完成一份文件更新本节，验证后仅经用户明确同意才提交。
+
+- [x] `scripts/jve-emby-register.js`：16 格输入、自动前进、退格回退与整码粘贴。
+- [x] `scripts/jve-emby-registration.mjs`：签发并校验 16 位大写字母与数字，带分隔符输入也可核销。
+- [x] 已上线，仅重启独立注册服务。浏览器验证每组四格、第 4 格自动跳至第 5 格、退格回到第 4 格，以及小写分组码粘贴后填入 16 格。线上签发码带连字符、小写提交返回 `201`，去掉连字符重复提交返回 `400`，测试账号已清理。旧脚本备份在 `/opt/jve-emby-registration/pre-16-digit/`。
+- [x] `scripts/jve-emby-register.js`：仅注册模式在桌面端加宽 50%，四组之间显示连字符，窄屏保留两行。
+- [x] 仅发布前端脚本，未重启服务。线上桌面浏览器实测注册卡片 `645px`、普通登录卡片 `430px`，四组各四格同排且有三个连字符，无横向溢出。旧脚本备份为 `/opt/jve-emby-registration/jve-emby-register.js.pre-wide`。
+- [x] `scripts/jve-emby-register.js`：注册表单用户名、密码同排，邀请码格从原样式限制后的 `50px` 降到约 `33.3px`。
+- [x] 前端已上线，未重启服务。线上浏览器确认用户名与密码同排、16 个邀请码格实测高 `33.33px`、邀请码仍占满整行；普通登录页仍为竖排。备份为 `/opt/jve-emby-registration/jve-emby-register.js.pre-compact`。
+- [x] 仅发布前端脚本，未重启服务。线上浏览器实测 16 个邀请码输入格均为 `40px`。备份为 `/opt/jve-emby-registration/jve-emby-register.js.pre-40px`。
+
+## 原版 A/B 实例
+
+用户已授权在阿里云并行部署；A 保留线上现状，B 仅加载《空军一号》《壮志凌云2》。不改生产数据、容器、STRM 或域名，不提交。
+
+- [x] 核实原版镜像 ID：`sha256:e9ae9018035d9f68a64a279daa68c96e2a7c83f04d0602b36ebbe9e2e01168e3`，与私有补丁构建记录一致；服务器内存可用约 783 MiB、磁盘可用 26 GiB。
+- [x] 隔离实例已启动，`/health` 返回正常；部署目录 `/opt/ai-emby-ab`，B 版监听 `127.0.0.1:5377`，数据库仅监听隔离命名空间的回环地址，不发布数据库端口；两份 STRM 样本已逐字节核对。
+- [x] 建库 `A/B Movies`，扫描完成且无错误；电影 API 返回 2 条，分别是《空军一号》《壮志凌云2》。
+- [x] 独立 `admin` 登录成功；本机 SSH 隧道 `127.0.0.1:15377` 的健康接口与网页均可访问。生产容器 ID、镜像 ID、启动时间与重启次数均未变化，A/B 都健康。未实测播放。
+- 登录密码保存在服务器仅 root 可读的 `/opt/ai-emby-ab/app.env`，不记入仓库。暂停 B 时先停 `ai-emby-ab`，再停 `ai-emby-ab-db`；恢复时顺序相反，保留两套独立数据卷。
+
+### B 版手机公网入口
+
+- [x] 独立虚拟主机 `emby-ab.jve.asia`，`/etc/nginx/conf.d/31-jve-emby-ab.conf` 反代 `127.0.0.1:5377`。限制登录频率、阻止外部管理接口，不改 A 版配置。回滚仅移出该文件，检查 Nginx 配置后重载。
+- [x] 非管理员 `ab-viewer` 创建完成，验证 HTTPS 登录及两部影片片单；密码保存于服务器仅 root 可读的 `/opt/ai-emby-ab/viewer.env`。
+- [x] 独立公网节点指定解析后，A/B 健康检查均为 HTTP 200，TLS 校验通过；生产容器未重启。
+- [x] 用户最终选用域名访问并已配置 DNS。复验两台权威 DNS 和 `223.5.5.5` 均返回 `emby-ab.jve.asia → 139.196.121.33`；独立公网节点使用最新 DNS 应答访问 B 版发现接口返回 HTTP 200，TLS 校验通过。部分系统解析器可能暂时保留此前的 NXDOMAIN 缓存。
+- [x] 用户确认后通过阿里云 DirectMail 发送 B 版普通账号邮件，SMTP 已接受，未核实收件箱投递；不记录密码。
+- [x] 已停用公网 IP 反代，配置备份在 `/opt/ai-emby-ab/32-jve-emby-ab-ip.conf.disabled`。复验 `5377` 仅监听回环，域名反代的 B 版发现接口正常，A/B 容器未重启。无需放行 TCP 5377，未修改安全组。
+
+### 手机播放 A/B 结果
+
+- [x] 用户手机在 B 版点播《空军一号》报 `Cannot read properties of undefined (reading 'length')`。模拟 Android 客户端请求确认，B 版两片的 `PlaybackInfo` 均有一个媒体源，但均缺 `RequiredHttpHeaders`。
+- [x] 线上 A 版《空军一号》的只读 `PlaybackInfo` 返回一个媒体源及 `RequiredHttpHeaders: []`，与已有 Android 兼容补丁一致。保留原版 B，未更改或重启两套部署；未验证视频实际解码及播放。
+
+- [x] 用户授权后，仅在 B 域名的 Nginx 反代为原版 `PlaybackInfo` 补 `RequiredHttpHeaders: []`。两部影片均用 Android 请求头复验，除该字段外媒体源内容一致。A、B 容器及原版镜像未变，未实测手机解码。
+- 回滚：以 `/opt/ai-emby-ab/nginx-domain-before-android-headers.conf` 恢复 `/etc/nginx/conf.d/31-jve-emby-ab.conf`，验证 Nginx 配置后重载。
+- [x] 手机反馈仍报错后，复验 B 的 `PlaybackInfo` 字段已返回，《空军一号》视频直链 Range 返回 HTTP 206。随后仅在 B 反代补影片详情媒体源字段和片头列表字段；两部影片复验通过，未登录请求片头接口仍返回 401，A/B 均未重启。
+- [ ] 等待手机实际播放复测。若仍失败，需按一次点播收集脱敏请求路由与状态，区分客户端解析或解码阶段。此次反代配置的回滚备份为 `/opt/ai-emby-ab/nginx-domain-before-android-detail-intros.conf`。
+
+### 官方 Emby C 版
+
+- [x] 用户授权独立部署官方参考版；只读加载 B 版的同两份 STRM，不改 A/B、旧容器及媒体文件。`emby-ref.jve.asia` 权威 DNS 已指向 `139.196.121.33`。
+- [x] Docker Hub 官方镜像 `emby/embyserver` 从 Vultr 中转，amd64 文件层指纹一致；上游摘要 `sha256:b5c1a00316672f54d91fbc96b8e5376d6a06590ddf728fcb7dd59976bbf8bab5`，阿里云运行镜像 ID `sha256:41b8ab71dccb8eb5b4f0c670bf049566d929df94e3c7f66d0bff949b803c5e82`。
+- [x] 官方版本 `4.10.3.0`，容器 `emby-ref`，配置目录 `/opt/emby-ref`、回环端口 `127.0.0.1:5477`。向导完成；普通账号 `ref-viewer` 登录成功。仅挂载并扫入两份 STRM，两片 `PlaybackInfo` 均返回单一可直放来源。
+- [x] 已发布 `/etc/nginx/conf.d/33-jve-emby-ref.conf`，外部节点验证 `https://emby-ref.jve.asia` 网页及发现接口 HTTP 200、证书校验正常；普通账号 HTTPS 登录成功，初始化接口公网返回 404。A/B 和旧容器的 ID、启动时间、状态均不变；尚未实测手机播放。
+- [x] 用户确认后通过阿里云 DirectMail 发送 C 版普通账号邮件，SMTP 已接受；未核实收件箱投递，清单不记录密码。
+- [x] 用户要求 C 版播放权限对齐停用的 `emby`。已关闭 `ref-admin`、`ref-viewer` 的视频转码、音频转码和重新封装；API 回读确认其他用户权限不变，C 版及其他容器未重启。手机直放待复测。

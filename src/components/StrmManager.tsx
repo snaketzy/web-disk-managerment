@@ -6,9 +6,12 @@ import {
   useLazyGetStrmJobQuery,
   useListFilesQuery,
   useScanStrmMutation,
+  useStrmTargetsQuery,
 } from '../features/fs/api'
 import type { StrmJob, StrmSource } from '../types'
 import { basename, joinPath, relativeSegments, storageRootOf } from '../utils/path'
+
+const dstRoot = '/Emby-strm'
 
 function extractError(e: unknown): string {
   const err = e as { data?: { message?: string }; error?: string; message?: string }
@@ -53,9 +56,8 @@ export default function StrmManager() {
   const [srcStorage, setSrcStorage] = useState('')
   const [srcPath, setSrcPath] = useState('')
   const [sources, setSources] = useState<StrmSource[]>([])
-  // 目标侧：浏览某挂载的下层目录，选中多个目标目录
-  const [dstStorage, setDstStorage] = useState('')
-  const [dstPath, setDstPath] = useState('')
+  // 目标侧只浏览阿里云专用挂载，可选择多个目录。
+  const [dstPath, setDstPath] = useState(dstRoot)
   const [targets, setTargets] = useState<string[]>([])
 
   const [jobId, setJobId] = useState<string | null>(null)
@@ -78,14 +80,6 @@ export default function StrmManager() {
     }
   }, [srcChoices, srcStorage])
 
-  // 目标侧默认选中第一个挂载
-  useEffect(() => {
-    if (!dstStorage && storages.length) {
-      setDstStorage(storages[0].name)
-      setDstPath(storages[0].path)
-    }
-  }, [storages, dstStorage])
-
   const listQuery = useListFilesQuery({ path: srcPath || '/' }, { skip: !srcPath })
   const items = useMemo(() => {
     const content = listQuery.data?.data?.content ?? []
@@ -94,13 +88,13 @@ export default function StrmManager() {
       .sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name, 'zh') : a.is_dir ? -1 : 1))
   }, [listQuery.data])
 
-  const dstListQuery = useListFilesQuery({ path: dstPath || '/' }, { skip: !dstPath })
+  const dstListQuery = useStrmTargetsQuery(dstPath)
   const dstItems = useMemo(() => {
-    const content = dstListQuery.data?.data?.content ?? []
+    const content = dstListQuery.currentData?.data?.content ?? []
     return [...content]
       .filter((i) => !i.name.startsWith('.'))
       .sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name, 'zh') : a.is_dir ? -1 : 1))
-  }, [dstListQuery.data])
+  }, [dstListQuery.currentData])
 
   // 生成任务完成后级联刷新：先刷新右侧目标面板，再刷新左侧源面板
   const listRefetchRef = useRef(listQuery.refetch)
@@ -112,8 +106,7 @@ export default function StrmManager() {
   const crumbs = relativeSegments(srcPath, srcStorage)
   const canGoUp = srcPath !== root
 
-  const dstRoot = storageRootOf(dstStorage)
-  const dstCrumbs = relativeSegments(dstPath, dstStorage)
+  const dstCrumbs = relativeSegments(dstPath, 'Emby-strm')
   const canDstUp = dstPath !== dstRoot
 
   // ---- 轮询任务 ----
@@ -179,11 +172,6 @@ export default function StrmManager() {
     }
   }
 
-  const switchDst = (name: string) => {
-    setDstStorage(name)
-    setDstPath(storageRootOf(name))
-  }
-
   const isTarget = (p: string) => targets.includes(p)
 
   const toggleTarget = (path: string) => {
@@ -238,7 +226,7 @@ export default function StrmManager() {
       return
     }
     if (!dstDirs.length) {
-      setNotice({ kind: 'err', text: '请至少选择一个目标挂载' })
+      setNotice({ kind: 'err', text: '请至少选择一个阿里云目标目录' })
       return
     }
     setNotice(null)
@@ -265,7 +253,7 @@ export default function StrmManager() {
       <div className="strm-header">
         <h2 className="strm-title">123盘 strm 管理系统</h2>
         <span className="strm-hint">
-          选择 123 云盘源目录或文件，生成 .strm 后上传到目标挂载（可多选）。STRM 保存按文件 ID 签名的固定播放地址。
+          选择 123 云盘源目录或文件，在阿里云 VPS 的 /home/admin/strm 下生成 .strm。STRM 保存按文件 ID 签名的固定播放地址。
         </span>
       </div>
 
@@ -394,22 +382,11 @@ export default function StrmManager() {
         <section className="pansou-section strm-col">
           <div className="strm-col-head">
             <span>② 目标目录（可多选）</span>
-            <select
-              className="pansou-select"
-              value={dstStorage}
-              onChange={(e) => switchDst(e.target.value)}
-            >
-              {storages.map((s) => (
-                <option key={s.path} value={s.name}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
           </div>
 
           <div className="strm-crumbs">
             <span className="strm-crumb" onClick={() => setDstPath(dstRoot)}>
-              {dstStorage || '根'}
+              Emby-strm
             </span>
             {dstCrumbs.map((c, i) => {
               const p = joinPath(dstRoot, dstCrumbs.slice(0, i + 1).join('/'))
@@ -429,14 +406,15 @@ export default function StrmManager() {
             >
               返回上级
             </button>
-            <button className="strm-mini-btn" onClick={() => toggleTarget(dstPath)}>
+            <button className="strm-mini-btn" disabled={!dstListQuery.currentData || dstListQuery.isError} onClick={() => toggleTarget(dstPath)}>
               {isTarget(dstPath) ? '✕ 取消当前目录' : '＋ 选为当前目录'}
             </button>
           </div>
 
           <div className="pansou-list-scroll strm-browse">
             {dstListQuery.isFetching && <div className="pansou-empty">加载中…</div>}
-            {!dstListQuery.isFetching && !dstItems.length && <div className="pansou-empty">空目录</div>}
+            {dstListQuery.isError && <div className="pansou-empty">{extractError(dstListQuery.error)}</div>}
+            {!dstListQuery.isFetching && !dstListQuery.isError && !dstItems.length && <div className="pansou-empty">空目录</div>}
             {dstItems.map((it) => {
               const p = joinPath(dstPath, it.name)
               if (!it.is_dir) {

@@ -1,0 +1,22 @@
+[Unit]
+Description=WDM Hong Kong public file download
+After=network.target
+
+[Service]
+Type=simple
+User=wdm-hk-transfer
+Group=wdm-hk-transfer
+WorkingDirectory=/usr/local/lib/wdm-hk-executor
+EnvironmentFile=/etc/wdm-hk-file-share.env
+ExecStart=/usr/local/lib/wdm-hk-executor/node /usr/local/lib/wdm-hk-executor/hk-file-share.mjs
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -5,7 +5,9 @@ import { navigate, select, setActive, setStorage, toggleHidden } from '../featur
 import {
   api,
   useAdminStoragesQuery,
+  useCancelTransferMutation,
   useGetFeralBatchQuery,
+  useGenerateHkShareMutation,
   useGetStoragesQuery,
   useLazyGenerateDirectLinkQuery,
   useLazyGetFileQuery,
@@ -403,12 +405,14 @@ export default function Panel({ side }: { side: Side }) {
   const [remove] = useRemoveMutation()
   const [startTransfer] = useStartTransferMutation()
   const [getTransferJob] = useLazyGetTransferJobQuery()
+  const [cancelTransfer, cancelTransferState] = useCancelTransferMutation()
   const [newFile] = useNewFileMutation()
   const [fetchFile] = useLazyGetFileQuery()
   const [reuseLocal] = useReuseLocalMutation()
   const [startRemoteReuse] = useStartRemoteReuseMutation()
   const [getReuseJob] = useLazyGetReuseJobQuery()
   const [fetchDirectLink] = useLazyGenerateDirectLinkQuery()
+  const [generateHkShare, { isLoading: sharingHkFile }] = useGenerateHkShareMutation()
   const [sftpMd5] = useSftpMd5Mutation()
   const [startRclone] = useStartRcloneTransferMutation()
   const [getRcloneJob] = useLazyGetRcloneJobQuery()
@@ -425,6 +429,8 @@ export default function Panel({ side }: { side: Side }) {
   const [error, setError] = useState<string | null>(null)
   const [reuseMsg, setReuseMsg] = useState<string | null>(null)
   const [transferMsg, setTransferMsg] = useState<string | null>(null)
+  const [hkCancelId, setHkCancelId] = useState<string | null>(null)
+  const transferRunning = useRef(false)
   const [rcloneJob, setRcloneJob] = useState<RcloneJob | null>(null)
   const [rcloneOpen, setRcloneOpen] = useState(false)
   const rcloneRunning = useRef(false)
@@ -432,7 +438,7 @@ export default function Panel({ side }: { side: Side }) {
   const [deleteOpen, setDeleteOpen] = useState(false)
   const deletePending = useRef(false)
   const [reuseMdOpen, setReuseMdOpen] = useState(false)
-  const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean } | null>(null)
+  const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean; expiresAt?: string } | null>(null)
   const [md5Dialog, setMd5Dialog] = useState<{ name: string; md5: string; copied: boolean; size: number } | null>(null)
   const [batchId, setBatchId] = useState('')
   const [batchOpen, setBatchOpen] = useState(false)
@@ -536,13 +542,14 @@ export default function Panel({ side }: { side: Side }) {
   // 生成直链：仅对选中的单个文件有效
   const selectedFile = selectedNames.length === 1 ? items.find((i) => i.name === selectedNames[0]) : undefined
   const canGenLink = !!selectedFile && !selectedFile.is_dir
+  const isHkPanel = panel.path === '/aliyun-hk' || panel.path.startsWith('/aliyun-hk/')
 
   const copyLink = async (url: string) => {
     try {
       await navigator.clipboard.writeText(url)
-      setLinkDialog((d) => (d ? { ...d, copied: true } : d))
+      setLinkDialog((d) => (d?.url === url ? { ...d, copied: true } : d))
     } catch {
-      setLinkDialog((d) => (d ? { ...d, copied: false } : d))
+      setLinkDialog((d) => (d?.url === url ? { ...d, copied: false } : d))
     }
   }
 
@@ -569,6 +576,21 @@ export default function Panel({ side }: { side: Side }) {
       void copyLink(url)
     } catch (e) {
       setError((e as { data?: { message?: string } })?.data?.message || '生成直链失败')
+    }
+  }
+
+  const doGenerateHkShare = async () => {
+    if (!isHkPanel || !selectedFile || selectedFile.is_dir || sharingHkFile) return
+    setError(null)
+    try {
+      const res = await generateHkShare(joinPath(panel.path, selectedFile.name)).unwrap()
+      if (!res.data?.url || !res.data.expiresAt) {
+        setError(res.message || '后端未返回分享链接')
+        return
+      }
+      setLinkDialog({ ...res.data, copied: false })
+    } catch (e) {
+      setError((e as { data?: { message?: string } })?.data?.message || '生成公开链接失败')
     }
   }
 
@@ -776,7 +798,7 @@ export default function Panel({ side }: { side: Side }) {
   // （COS 同挂载实为 copy+delete），实测可达 2 分钟以上；若让浏览器一直挂着这个请求，会被中间层
   // 掐断（Cloudflare 524 / 网络空闲 ETIMEDOUT）。改由后端持有长请求，前端只轮询状态。
   const transfer = async (mode: 'copy' | 'move') => {
-    if (!selectedNames.length) return
+    if (!selectedNames.length || transferRunning.current) return
     if (!otherPanel.storage) {
       setError('对侧面板未选择存储')
       return
@@ -786,13 +808,15 @@ export default function Panel({ side }: { side: Side }) {
       return
     }
     // 源为 SFTP、目标为 S3：自动改走 rclone（在源服务器本机直传）
-    if (selfDriver === 'SFTP' && otherDriver === 'S3') {
+    const hkTarget = otherPanel.path === '/aliyun-hk' || otherPanel.path.startsWith('/aliyun-hk/')
+    if (!hkTarget && selfDriver === 'SFTP' && otherDriver === 'S3') {
       await runRcloneTransfer(mode)
       return
     }
     const verb = mode === 'copy' ? '复制' : '移动'
+    transferRunning.current = true
     setError(null)
-    setTransferMsg(`${verb}中：正在向 OpenList 提交任务…`)
+    setTransferMsg(`${verb}中：${hkTarget ? '正在向香港提交直拉任务' : '正在向 OpenList 提交任务'}…`)
     try {
       const start = await startTransfer({
         mode,
@@ -809,24 +833,42 @@ export default function Panel({ side }: { side: Side }) {
         setError(`${verb}失败：后端未返回任务号，请先重启后端使新接口生效`)
         return
       }
-      // 轮询后台任务直到结束（大目录可能持续 1–2 分钟以上）
+      const hk = start.data?.data?.route === 'hk'
+      if (hk) setHkCancelId(jobId)
       const startedAt = Date.now()
+      let retryStatus = false
       for (;;) {
-        await new Promise((r) => setTimeout(r, 1000))
+        await new Promise((r) => setTimeout(r, retryStatus ? 5000 : 1000))
         const q = await getTransferJob(jobId)
         if (q.error) {
-          setError(`${verb}状态查询失败`)
+          const message = mutationErrorText(q.error)
+          if (hk && 'status' in q.error && q.error.status !== 404 && q.error.status !== 401) {
+            setTransferMsg(`香港任务暂时无法确认状态：${message}（正在重试，任务号 ${jobId}）`)
+            retryStatus = true
+            continue
+          }
+          setError(`${verb}状态查询失败：${message}`)
           break
         }
+        retryStatus = false
         const job = q.data?.data
         if (!job) continue
         if (job.state === 'running') {
           const secs = Math.round((Date.now() - startedAt) / 1000)
-          setTransferMsg(`${verb}中：${job.message}（已 ${secs}s，大目录可能需 1–2 分钟）`)
+          const bytes = hk && job.processedBytes != null
+            ? `，${fmtSize(job.processedBytes)}${job.totalBytes ? ` / ${fmtSize(job.totalBytes)}` : ''}` : ''
+          if (hk && job.cancelable === false) setHkCancelId(null)
+          setTransferMsg(`${verb}中：${job.message}（已 ${secs}s${bytes}）`)
           continue
         }
+        if (hk && (job.published || job.undeleted?.length)) dispatch(api.util.invalidateTags(['List']))
+        if (job.state === 'canceled') {
+          flashReuse(`已取消${verb}`)
+          break
+        }
         if (job.state === 'error') {
-          setError(`${verb}失败：${job.message}`)
+          const undeleted = job.undeleted?.length ? `；未确认移除：${job.undeleted.join('、')}` : ''
+          setError(`${verb}失败：${job.message}${undeleted}`)
           break
         }
         if (job.taskCount > 0) flashReuse(`已提交${verb}任务（${job.taskCount} 项），进度见底部任务栏`)
@@ -840,8 +882,16 @@ export default function Panel({ side }: { side: Side }) {
     } catch (e) {
       setError((e as Error).message || `${verb}失败`)
     } finally {
+      transferRunning.current = false
+      setHkCancelId(null)
       setTransferMsg(null)
     }
+  }
+
+  const requestHkCancel = async (jobId: string) => {
+    const result = await cancelTransfer(jobId)
+    if ('error' in result) setError(`取消香港任务失败：${mutationErrorText(result.error)}`)
+    else setHkCancelId((current) => current === jobId ? null : current)
   }
 
   // 统一上传执行：串行上传、实时上报进度、支持取消
@@ -1210,6 +1260,16 @@ export default function Panel({ side }: { side: Side }) {
         >
           生成直链
         </button>
+        {isHkPanel && (
+          <button
+            className="ico"
+            title="选中单个阿里云香港文件，生成 24 小时有效的公开下载链接"
+            disabled={!canGenLink || sharingHkFile}
+            onClick={() => void doGenerateHkShare()}
+          >
+            {sharingHkFile ? '生成中…' : '生成公开链接'}
+          </button>
+        )}
         <button
           className="ico"
           title={md5Title || 'SSH 到源服务器执行 md5sum 计算选中文件的 MD5（不下载文件，仅 SFTP 挂载可用）'}
@@ -1339,7 +1399,7 @@ export default function Panel({ side }: { side: Side }) {
         </button>
         <button
           className="ico"
-          disabled={!selectedNames.length || !otherPanel.storage}
+          disabled={!!transferMsg || !selectedNames.length || !otherPanel.storage}
           title="复制到对侧面板 (F5)"
           onClick={() => void transfer('copy')}
         >
@@ -1347,7 +1407,7 @@ export default function Panel({ side }: { side: Side }) {
         </button>
         <button
           className="ico"
-          disabled={!selectedNames.length || !otherPanel.storage}
+          disabled={!!transferMsg || !selectedNames.length || !otherPanel.storage}
           title="移动到对侧面板 (F6)"
           onClick={() => void transfer('move')}
         >
@@ -1356,7 +1416,11 @@ export default function Panel({ side }: { side: Side }) {
       </div>
 
       {busy && <div className="panel-busy">处理中…</div>}
-      {transferMsg && <div className="panel-busy">{transferMsg}</div>}
+      {transferMsg && <div className="panel-busy" role="status">
+        {transferMsg}
+        {hkCancelId && <button type="button" className="ico" disabled={cancelTransferState.isLoading}
+          onClick={() => void requestHkCancel(hkCancelId)}>取消香港任务</button>}
+      </div>}
       {reuseMsg && <div className="panel-busy">{reuseMsg}</div>}
       {batchId && batchOpen && (
         <FeralBatchDialog key={batchId} job={batchMissing ? undefined : batchJob}
@@ -1405,7 +1469,7 @@ export default function Panel({ side }: { side: Side }) {
       {linkDialog && (
         <div className="modal-overlay" onMouseDown={() => setLinkDialog(null)}>
           <div className="modal modal-wide" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="modal-title">文件直链</div>
+            <div className="modal-title">{linkDialog.expiresAt ? '香港文件公开链接' : '文件直链'}</div>
             <label className="modal-label">
               {linkDialog.copied ? '已复制到剪贴板' : '直链如下（点击「复制」或选中后手动复制）'}
             </label>
@@ -1421,10 +1485,12 @@ export default function Panel({ side }: { side: Side }) {
               </button>
             </div>
             <div className="modal-hint">
-              直链默认为公开资源，请勿用于图床 / 软件分发等场景；有效期由 123 侧控制。
+              {linkDialog.expiresAt
+                ? `持有链接即可免登录下载，有效期 24 小时，到期时间：${new Date(linkDialog.expiresAt).toLocaleString()}。`
+                : '直链默认为公开资源，请勿用于图床 / 软件分发等场景；有效期由 123 侧控制。'}
             </div>
             <div className="modal-actions">
-              <button className="btn" onClick={() => window.open(linkDialog.url, '_blank')}>
+              <button className="btn" onClick={() => window.open(linkDialog.url, '_blank', 'noopener,noreferrer')}>
                 打开
               </button>
               <button className="btn btn-primary" onClick={() => setLinkDialog(null)}>

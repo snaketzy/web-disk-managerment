@@ -1,0 +1,19 @@
+handle /hk-share/* {
+	log_skip
+	reverse_proxy 127.0.0.1:3082 {
+		header_up -Authorization
+		header_up -Cookie
+		flush_interval -1
+	}
+}
+
+handle_errors {
+	@hkShareError path /hk-share/*
+	handle @hkShareError {
+		header Cache-Control "no-store"
+		respond "Download unavailable" 503
+	}
+	handle {
+		respond "{err.status_text}" {err.status_code}
+	}
+}

@@ -113,7 +113,7 @@ export default function EmbyManager() {
       <div className="strm-header">
         <h2 className="strm-title">Emby 控制面板</h2>
         <span className="strm-hint">
-          管理 VPS 上的 Emby 服务器：列出/查看媒体库、刷新扫描、新建/删除媒体库、增删媒体库目录；下方展示系统层 rclone 挂载与服务状态，支持重启。
+          管理 VPS 上的 Emby 服务器：列出/查看媒体库、刷新扫描、新建/删除媒体库、增删媒体库目录；下方展示媒体挂载与可重启服务的状态。
         </span>
       </div>
 
@@ -212,7 +212,7 @@ export default function EmbyManager() {
               <div className="emby-addpath">
                 <input
                   className="pansou-input"
-                  placeholder="添加目录，如 /media/cos-emby"
+                  placeholder="添加目录，如 /media/emby-cos/电影"
                   value={pathInputs[lib.name] || ''}
                   onChange={(e) => setPathInputs((prev) => ({ ...prev, [lib.name]: e.target.value }))}
                   onKeyDown={(e) => e.key === 'Enter' && doAddPath(lib)}
@@ -254,7 +254,7 @@ export default function EmbyManager() {
               <span>目录</span>
               <textarea
                 className="pansou-input emby-textarea"
-                placeholder="每行一个目录，如&#10;/media/cos-emby&#10;/media/emby-cdn"
+                placeholder="每行一个目录，如&#10;/media/emby-cos/电影&#10;/media/emby-cdn"
                 value={newPaths}
                 onChange={(e) => setNewPaths(e.target.value)}
               />

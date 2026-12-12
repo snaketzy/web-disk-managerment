@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import express from 'express'
 import { createHotChartStore, HOT_DAY_MS } from './hot-chart-store.mjs'
 import { hotChartHandler, startHotChartScheduler } from './hot-chart-service.mjs'
@@ -65,6 +67,37 @@ test('SQLite persists source success and failure separately, catches up once per
   } finally {
     readOnly.close()
   }
+})
+
+test('keeps more than 30 snapshots and reports observed chart days without filling gaps', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wdm-hot-history-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const filename = join(dir, 'test.sqlite')
+  let day = 0
+  const store = createHotChartStore({ filename, now: () => slot + day * HOT_DAY_MS })
+  try {
+    for (day = 0; day < 35; day++) {
+      await store.collectDue({
+        iqiyi: async () => {
+          if (day === 2) throw new Error('upstream timeout')
+          if (day === 4) return [chart([work('Example', { year: 2020 })])]
+          if (day === 6) return [chart([work('Example')], { key: 'other' })]
+          return [chart([work('Example', { year: 2026, rank: day === 0 ? 2 : 5 })])]
+        },
+      })
+    }
+  } finally {
+    store.close()
+  }
+  const script = fileURLToPath(new URL('../scripts/hot-chart-history.mjs', import.meta.url))
+  const result = JSON.parse(execFileSync(process.execPath, [
+    script, filename, 'iqiyi', 'movies', '2026-12-06', '2027-01-09', 'Example', '2026',
+  ], { encoding: 'utf8' }))
+  assert.deepEqual(result, {
+    source: 'iqiyi', chartKey: 'movies', title: 'Example', year: '2026', from: '2026-12-06', to: '2027-01-09',
+    onChartDays: 32, observedOffChartDays: 1, unknownDays: 2,
+    longestObservedStreak: 28, firstSeen: '2026-12-06', lastSeen: '2027-01-09', bestRank: 2,
+  })
 })
 
 test('total retains six categories and memberships without rank or false identity merges', async (t) => {
@@ -188,7 +221,7 @@ test('read-only HTTP contracts use separate defaults and require a dedicated ext
   assert.equal(calls, 1)
 })
 
-test('keeps the latest 30 successful snapshots and prunes their dependent entries', async (t) => {
+test('retains successful snapshots and their entries after a failed collection', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'wdm-hot-history-'))
   const filename = join(dir, 'test.sqlite')
   let time = slot
@@ -210,9 +243,9 @@ test('keeps the latest 30 successful snapshots and prunes their dependent entrie
   const db = new DatabaseSync(filename, { readOnly: true })
   try {
     const snapshot = db.prepare('SELECT count(*) AS n, min(collected_at) AS oldest FROM hot_chart_snapshots').get()
-    assert.equal(snapshot.n, 30)
-    assert.equal(snapshot.oldest, slot + 2 * HOT_DAY_MS)
-    assert.equal(db.prepare('SELECT count(*) AS n FROM hot_chart_entries').get().n, 30)
+    assert.equal(snapshot.n, 32)
+    assert.equal(snapshot.oldest, slot)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM hot_chart_entries').get().n, 32)
     assert.equal(db.prepare('SELECT failure_reason FROM hot_chart_sources').get().failure_reason, 'empty')
   } finally {
     db.close()

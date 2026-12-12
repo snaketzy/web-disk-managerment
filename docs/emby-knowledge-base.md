@@ -9,8 +9,11 @@
 
 ## 0. 来源索引
 
+**当前生产 STRM 存储：** 已从 COS 迁至阿里云 `/home/admin/strm`，WDM 通过 `/Emby-strm` 读写；容器内仍使用 `/media/emby-cos`。部署、验证和回滚以 [STRM 阿里云本地存储](strm-aliyun-storage.md) 为准。本知识库中的旧 COS 主库挂载描述及旧方案文档保留作历史对照，独立 CDN 库不变。
+
 | 项目 | 文件 | 主题 |
 |---|---|---|
+| web-disk-managerment | [docs/strm-aliyun-storage.md](strm-aliyun-storage.md) | 当前生产 STRM 路径、WDM 生成与分类、巡检和回滚 |
 | web-disk-managerment | [docs/emby-strm-123-direct-link.md](file:///Users/jerry/Working/芮智联睿/Repositories/web-disk-managerment/docs/emby-strm-123-direct-link.md) | Emby + strm + 123 直链 + COS 集成方案（结论归档） |
 | web-disk-managerment | [docs/strm-123直链-COS-方案评估.md](file:///Users/jerry/Working/芮智联睿/Repositories/web-disk-managerment/docs/strm-123直链-COS-方案评估.md) | 同上：可行性评估与安全暴露分析 |
 | web-disk-managerment | [server/index.mjs](file:///Users/jerry/Working/芮智联睿/Repositories/web-disk-managerment/server/index.mjs) | `GET /api/stream/resolve`（302 间接层）、`/api/pan123/direct-link`、`pan123SignDirectLink`（URL 鉴权签名） |
@@ -55,7 +58,7 @@
 - **根目录（ID=0）不支持直链** → 挂载点/遍历起点必须是已启用直链的**子目录**。
 - 直链**消耗直链流量包**，播放即计费；量大时存在成本。
 - 直链**带时效**，不是永久地址（是否长效取决于 URL 鉴权开关，见 §4）。
-- **命名与结构**：strm 要镜像目录结构到 COS；文件名符合 Emby 刮削规则。
+- **命名与结构**：保留作品及分集目录结构；文件名符合 Emby 刮削规则。本项目生产目标是 `/Emby-strm`，不是 COS。
 - **性能坑**：现有 `pan123FileId` 是「每次从根逐级 list」，对 N 个文件是 O(N×深度) 次调用，上万文件很慢且易触发限流。落地应改为**一次递归 list 直接拿 fileID**（123 `file/list` 返回里带 `fileID`），可不经 OpenList。
 - **限流**：逐文件调 `direct-link/url` 要加**节流 + 重试 + 断点续跑**（结果落盘）。
 - **运行节点**：按项目测速结论，**用阿里云国内节点**跑 123 API 最稳。
