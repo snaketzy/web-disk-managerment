@@ -1,0 +1,38 @@
+{
+	admin off
+	default_sni 191.222.217.24
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+http://191.222.217.24:80 {
+	bind 191.222.217.24
+	respond 404
+}
+
+https://191.222.217.24:8443 {
+	bind 191.222.217.24
+	tls {
+		issuer acme https://acme-v02.api.letsencrypt.org/directory {
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+	handle /dmit-share/* {
+		log_skip
+		reverse_proxy 127.0.0.1:3082 {
+			header_up -Authorization
+			header_up -Cookie
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+	handle_errors {
+		header Cache-Control "no-store"
+		respond "Download unavailable" 503
+	}
+}

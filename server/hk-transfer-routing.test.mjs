@@ -52,7 +52,7 @@ async function eventually(fn) {
   assert.fail('Timed out waiting for the local fixture')
 }
 
-async function fixture(t, workerEnabled = true) {
+async function fixture(t, workerEnabled = true, { dmitEnabled, ...transferEnv } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'wdm-hk-routing-'))
   const cleanup = [() => rm(dir, { recursive: true, force: true })]
   t.after(async () => {
@@ -95,6 +95,8 @@ async function fixture(t, workerEnabled = true) {
       FILE_LOCATION_DB_FILE: join(dir, 'locator.sqlite'), WDM_HOT_DB_PATH: join(dir, 'hot.sqlite'),
       PAN123_PLAYBACK_DB_FILE: join(dir, 'playback.sqlite'),
       ...(workerEnabled && { WDM_HK_TRANSFER_URL: urlOf(worker), WDM_HK_TRANSFER_TOKEN: fixtureToken }),
+      ...(dmitEnabled && { WDM_DMIT_TRANSFER_URL: urlOf(worker), WDM_DMIT_TRANSFER_TOKEN: fixtureToken }),
+      ...transferEnv,
     },
   })
   const stopped = once(child, 'close')
@@ -166,6 +168,18 @@ test('A missing worker configuration never submits a legacy copy or move', async
   assert.deepEqual(f.workerCalls, [])
 })
 
+test('Migration disables Hong Kong and prevents DMIT copies from falling back through Vultr', async (t) => {
+  const f = await fixture(t, true, { WDM_HK_TRANSFER_DISABLED: '1', WDM_DMIT_TRANSFER_PENDING: '1' })
+  for (const dst_dir of ['/aliyun-hk', '/aliyun-hk/archive', '/dmit', '/dmit/archive']) {
+    for (const mode of ['copy', 'move']) {
+      assert.equal((await f.request(transfer, { ...input, dst_dir, mode })).status, 409)
+    }
+    assert.equal((await f.request('/api/rclone/transfer', { ...input, dst_dir, dst_mount: '/other' })).status, 409)
+  }
+  assert.deepEqual(f.workerCalls, [])
+  assert.deepEqual(f.legacy, [])
+})
+
 test('Only the seven accepted source mounts can submit Hong Kong jobs', async (t) => {
   const f = await fixture(t)
   for (const src_dir of ['/123pan', '/123pan/TV', '/115-backup', '/wdm-health', '/']) {
@@ -179,4 +193,54 @@ test('Only the seven accepted source mounts can submit Hong Kong jobs', async (t
   }
   assert.equal(f.workerCalls.length, 7)
   assert.deepEqual(f.legacy, [])
+})
+
+test('DMIT accepts verified copies, reports progress and cancellation, and never falls back', async (t) => {
+  const f = await fixture(t, false, { dmitEnabled: true, WDM_HK_TRANSFER_DISABLED: '1' })
+  const copy = { ...input, dst_dir: '/dmit/archive' }
+  assert.equal((await f.request(transfer, { ...copy, src_dir: '/123pan' })).status, 409)
+  assert.equal((await f.request(transfer, { ...copy, mode: 'move' })).status, 409)
+  assert.equal((await f.request('/api/rclone/transfer', { ...copy, dst_mount: '/dmit' })).status, 409)
+  const start = await f.request(transfer, copy)
+  assert.equal(start.json.data.route, 'dmit')
+  const id = start.json.data.jobId
+  assert.equal(f.workerCalls[0].body.dst_dir, '/dmit/archive')
+  assert.equal((await f.request(`${transfer}/${id}`)).json.data.route, 'dmit')
+  const feed = (await f.request(`${transfer}/task-feed`)).json.data
+  assert.equal(feed[0].source, 'dmit')
+  assert.equal(feed[0].mode, 'copy')
+  assert.equal(feed[0].message, 'DMIT端正在处理')
+  assert.deepEqual((await f.request(`${transfer}/hk-tasks`)).json.data, [])
+  assert.equal((await f.request(`${transfer}/${id}/cancel`, {})).json.data.state, 'canceled')
+  assert.deepEqual(f.legacy, [])
+})
+
+test('The Hong Kong task feed shows byte progress and terminal status without querying legacy tasks', async (t) => {
+  const f = await fixture(t)
+  const feed = `${transfer}/hk-tasks`
+  assert.deepEqual((await f.request(feed)).json.data, [])
+  const { jobId } = (await f.request(transfer, input)).json.data
+  const first = (await f.request(feed)).json.data[0]
+  assert.deepEqual({ ...first, startedAt: typeof first.startedAt }, {
+    id: jobId, mode: 'copy', name: 'video.mkv', startedAt: 'number',
+    state: 'running', message: '香港端正在处理', processedBytes: 7, totalBytes: 15, statusUnavailable: false,
+  })
+  f.jobs.get(jobId).processedBytes = 11
+  assert.equal((await f.request(feed)).json.data[0].processedBytes, 11)
+  Object.assign(f.jobs.get(jobId), { state: 'done', processedBytes: 15 })
+  assert.equal((await f.request(feed)).json.data[0].state, 'done')
+  const calls = f.workerCalls.length
+  assert.equal((await f.request(feed)).json.data[0].state, 'done')
+  assert.equal(f.workerCalls.length, calls)
+  assert.ok(f.legacy.every((call) => metadataCalls.has(call.url)))
+})
+
+test('A temporary worker outage preserves the last reported bytes in the task feed', async (t) => {
+  const f = await fixture(t)
+  await f.request(transfer, input)
+  await close(f.worker)
+  const [row] = (await f.request(`${transfer}/hk-tasks`)).json.data
+  assert.equal(row.state, 'running')
+  assert.equal(row.processedBytes, 7)
+  assert.equal(row.statusUnavailable, true)
 })

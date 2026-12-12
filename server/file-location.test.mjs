@@ -327,6 +327,11 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
   assert.equal((await fetch(mountsUrl, { headers: { Cookie: `${cookie}0` } })).status, 401)
   assert.deepEqual(await call('/file-location/mounts'), [{ path: '/A' }, { path: '/B' }])
   const query = (mount, q = 'film') => call(`/file-location?${new URLSearchParams({ mount, q })}`)
+  const refreshDirectory = (path) => fetch(`${base}/file-location`, {
+    ...jsonPost({ mount: '/A', action: 'update-directory', path }),
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+  })
+  assert.equal((await refreshDirectory('/A/empty')).status, 409)
   for (const mount of ['/A', '/B']) {
     await call('/file-location', { mount, action: 'initialize' })
     await until(() => query(mount), (result) => !!result.updatedAt && !result.busy)
@@ -374,6 +379,23 @@ test('WDM waits for OpenList transfer completion and refreshes both sides of a m
   assert.equal(failed.progress, null)
   assert.equal(failed.updatedAt, updatedAt)
   assert.deepEqual(files(failed), ['/A/empty/renamed'])
+  omitListing = false
+  const beforeLocal = reads.length
+  for (const path of ['/A', '/B', '/A/film.mkv', '/A/missing', '/A/empty/../empty']) {
+    assert.equal((await refreshDirectory(path)).status, 400, path)
+  }
+  assert.equal(reads.length, beforeLocal)
+  contents['/A/empty/renamed'].push(file('new.mkv'))
+  contents['/A'].push(file('not-refreshed.mkv'))
+  const localRefresh = await refreshDirectory('/A/empty')
+  assert.equal(localRefresh.status, 202)
+  assert.equal((await localRefresh.json()).data.busy, true)
+  assert.equal((await refreshDirectory('/A/empty')).status, 409)
+  const refreshed = await until(() => query('/A', 'new'), (result) => !result.busy)
+  assert.equal(refreshed.error, '')
+  assert.deepEqual(files(refreshed), ['/A/empty/renamed/new.mkv'])
+  assert.deepEqual(files(await query('/A', 'not-refreshed')), [])
+  assert.deepEqual(reads.slice(beforeLocal), ['/A', '/A/empty', '/A/empty/renamed'])
   for (let attempt = 0; attempt < 4; attempt++) {
     assert.equal((await fetch(unlockUrl, jsonPost({ name: 'wrong' }))).status, 401)
   }

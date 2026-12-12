@@ -14,6 +14,7 @@ const FAILURE_MESSAGES = new Map([
   ['source_remove_failed', '文件已发布到香港，但部分源文件未确认移除'],
   ['publish_failed', '香港端无法发布文件，请检查目标目录、权限和可用空间'],
   ['deadline_exceeded', '香港任务超过运行时限'],
+  ['insufficient_space', '目标磁盘可用空间不足，未开始下载'],
 ]);
 
 function failure(code, message, status) {
@@ -33,11 +34,11 @@ function validAbsolutePath(path) {
     (path === '/' || path.slice(1).split('/').every(validSegment));
 }
 
-export function classifyHkDestination(path) {
+export function classifyHkDestination(path, targetMount = ROOT) {
   if (!validAbsolutePath(path)) {
     throw failure('HK_TRANSFER_INPUT', '传输目标路径无效或不规范');
   }
-  return path === ROOT || path.startsWith(`${ROOT}/`);
+  return path === targetMount || path.startsWith(`${targetMount}/`);
 }
 
 function checkedId(id) {
@@ -94,19 +95,22 @@ function sanitizeJob(envelope, id, token) {
   return result;
 }
 
-export function createHkTransferClient({ baseUrl, token, fetchImpl = globalThis.fetch } = {}) {
+export function createHkTransferClient({ baseUrl, token, fetchImpl = globalThis.fetch, targetMount = ROOT } = {}) {
+  const forTarget = (message) => targetMount === '/dmit'
+    ? message.replaceAll('香港', 'DMIT').replaceAll('Hong Kong', 'DMIT')
+    : message;
   // Use a literal loopback address so resolving the worker never requires DNS.
-  if (typeof baseUrl !== 'string' ||
+  if (![ROOT, '/dmit'].includes(targetMount) || typeof baseUrl !== 'string' ||
       !/^https?:\/\/(?:127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?\/?$/.test(baseUrl) ||
       typeof token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*$/.test(token) ||
       typeof fetchImpl !== 'function') {
-    throw failure('HK_TRANSFER_CONFIG', '香港直拉服务尚未配置');
+    throw failure('HK_TRANSFER_CONFIG', forTarget('香港直拉服务尚未配置'));
   }
   let origin;
   try {
     origin = new URL(baseUrl).origin;
   } catch {
-    throw failure('HK_TRANSFER_CONFIG', '香港直拉服务尚未配置');
+    throw failure('HK_TRANSFER_CONFIG', forTarget('香港直拉服务尚未配置'));
   }
 
   async function request(method, pathname, id, payload) {
@@ -122,7 +126,7 @@ export function createHkTransferClient({ baseUrl, token, fetchImpl = globalThis.
         ...(payload && { body: JSON.stringify(payload) }),
       });
     } catch {
-      throw failure('HK_TRANSFER_TRANSPORT', '无法连接香港直拉服务');
+      throw failure('HK_TRANSFER_TRANSPORT', forTarget('无法连接香港直拉服务'));
     }
     if (!response.ok) {
       const { status } = response;
@@ -132,7 +136,7 @@ export function createHkTransferClient({ baseUrl, token, fetchImpl = globalThis.
           : status === 401 ? '香港直拉服务认证失败'
             : status === 503 ? '香港直拉服务暂不可用或任务已满'
               : '香港直拉服务拒绝了请求';
-      throw failure('HK_TRANSFER_HTTP', message, status);
+      throw failure('HK_TRANSFER_HTTP', forTarget(message), status);
     }
     let body;
     try {
@@ -140,18 +144,19 @@ export function createHkTransferClient({ baseUrl, token, fetchImpl = globalThis.
     } catch {
       throw protocolError();
     }
-    return sanitizeJob(body, id, token);
+    const job = sanitizeJob(body, id, token);
+    return { ...job, message: forTarget(job.message) };
   }
 
   return {
     async start(payload) {
       const { mode, src_dir, dst_dir, names } = payload ?? {};
       const id = checkedId(payload?.id);
-      if (!classifyHkDestination(dst_dir) || !validAbsolutePath(src_dir) ||
+      if (!classifyHkDestination(dst_dir, targetMount) || !validAbsolutePath(src_dir) ||
           (mode !== 'copy' && mode !== 'move') || (mode === 'move' && src_dir === '/') ||
           !Array.isArray(names) || !names.length ||
           !Array.from(names).every((name) => typeof name === 'string' && !name.includes('/') && validSegment(name))) {
-        throw failure('HK_TRANSFER_INPUT', 'Invalid Hong Kong transfer parameters');
+        throw failure('HK_TRANSFER_INPUT', forTarget('Invalid Hong Kong transfer parameters'));
       }
       return request('POST', '/jobs', id, { id, mode, src_dir, dst_dir, names: Array.from(names) });
     },

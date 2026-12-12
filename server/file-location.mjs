@@ -101,6 +101,13 @@ export function createFileLocation({
     return { updatedAt: updatedAt(mount), busy, error: state?.error ?? '', progress }
   }
 
+  function hasDirectory({ id, mount, boundaries }, path) {
+    return typeof path === 'string' && path !== mount && within(mount, path) &&
+      path.slice(1).split('/').every((part) => isName(part) && !part.includes('\\')) &&
+      !boundaries.some((boundary) => within(boundary, path)) &&
+      !!open().prepare('SELECT 1 FROM locator_entry WHERE mount = ? AND path = ? AND is_dir = 1').get(id, path)
+  }
+
   function search(mount, term, page, mode = 'all') {
     if (mode === 'duplicates') return duplicates(mount, term, page)
     const matches = `
@@ -304,6 +311,7 @@ export function createFileLocation({
     states.set(id, state)
     queue = queue.then(async () => {
       const progress = { phase: 'scanning', scanned: 0, discovered: 0 }
+      state.error = ''
       state.progress = progress
       try {
         if (!paths || updatedAt(id)) await refresh(scope, paths, progress)
@@ -319,7 +327,7 @@ export function createFileLocation({
 
   if (tvSnapshots) open()
   return {
-    status, search, enqueue, idle: () => queue, close: () => {
+    status, search, hasDirectory, enqueue, idle: () => queue, close: () => {
       tvSnapshots?.close()
       db?.close()
     },

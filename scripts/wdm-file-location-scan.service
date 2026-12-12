@@ -1,0 +1,14 @@
+[Unit]
+Description=WDM file location full scan for /123pan
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/web-disk-manager
+ExecStart=/usr/bin/node /opt/web-disk-manager/scripts/wdm-file-location-scan.mjs
+TimeoutStartSec=65min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+IPAddressDeny=any
+IPAddressAllow=localhost

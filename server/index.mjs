@@ -25,6 +25,7 @@ import { registerEmbyCategories } from './emby-categories.mjs'
 import { isStrmTarget, requireStrmMount, STRM_MOUNT } from './strm-storage.mjs'
 import { classifyHkDestination, createHkTransferClient } from './hk-transfer-client.mjs'
 import { isHkShareFilePath, issueHkFileShare } from './hk-file-share.mjs'
+import { readDmitTransferStatus } from './dmit-transfer-status.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -525,17 +526,23 @@ app.get('/api/file-location', async (req, res) => {
 })
 
 app.post('/api/file-location', async (req, res) => {
-  const { mount, action } = req.body ?? {}
-  if (typeof mount !== 'string' || !['initialize', 'update'].includes(action)) {
+  const { mount, action, path: directory } = req.body ?? {}
+  if (typeof mount !== 'string' || !['initialize', 'update', 'update-directory'].includes(action)) {
     return fail(res, new Error('索引操作参数无效'), 400)
   }
   try {
     const scope = await getLocatorScope(mount)
     if (!scope) return fail(res, new Error('请选择有效的 123 网盘挂载'), 400)
-    const { updatedAt } = locator.status(scope.id)
-    if (action === 'update' && !updatedAt) return fail(res, new Error('请先初始化索引'), 409)
+    const { updatedAt, busy } = locator.status(scope.id)
+    if (action !== 'initialize' && !updatedAt) return fail(res, new Error('请先初始化索引'), 409)
     if (action === 'initialize' && updatedAt) return fail(res, new Error('索引已存在，请使用更新索引'), 409)
-    if (!locator.enqueue(scope)) return fail(res, new Error('索引正在更新，请稍候'), 409)
+    const local = action === 'update-directory'
+    if (local && !locator.hasDirectory(scope, directory)) {
+      return fail(res, new Error('请选择当前挂载中已索引的目录'), 400)
+    }
+    if (busy || !locator.enqueue(scope, local ? [directory] : null)) {
+      return fail(res, new Error('索引正在更新，请稍候'), 409)
+    }
     res.status(202).json({ code: 200, data: locator.status(scope.id) })
   } catch (e) { fail(res, e) }
 })
@@ -616,28 +623,33 @@ app.get('/api/fs/get', async (req, res) => {
   }
 })
 
-// This management endpoint stays behind the WDM login; only Hong Kong serves the public URL.
-app.post('/api/fs/hk-share', async (req, res) => {
+// Signing stays behind WDM login; the storage host serves the signed download.
+const signFileShare = (site, hostName, envPrefix) => async (req, res) => {
   res.set('Cache-Control', 'no-store')
   const filePath = req.body?.path
-  if (!isHkShareFilePath(filePath)) return fail(res, new Error('仅支持阿里云香港的单个文件'), 400)
+  if (!isHkShareFilePath(filePath, site)) return fail(res, new Error(`仅支持 ${hostName} 的单个文件`), 400)
 
-  const secret = process.env.HK_FILE_SHARE_SECRET
-  const publicOrigin = process.env.HK_FILE_SHARE_ORIGIN
-  if (!secret || !publicOrigin) return fail(res, new Error('香港文件分享尚未启用'), 503)
+  const secret = process.env[`${envPrefix}_FILE_SHARE_SECRET`]
+  const publicOrigin = process.env[`${envPrefix}_FILE_SHARE_ORIGIN`]
+  if (!secret || !publicOrigin) return fail(res, new Error(`${hostName} 文件分享尚未启用`), 503)
   try {
     const { status, json } = await olJson('/api/fs/get', { path: filePath })
     if (status !== 200 || json?.code !== 200) {
-      return fail(res, new Error(json?.message || '无法读取香港文件信息'), status === 404 || json?.code === 404 ? 404 : 502)
+      return fail(res, new Error(json?.message || `无法读取 ${hostName} 文件信息`), status === 404 || json?.code === 404 ? 404 : 502)
     }
     const file = json.data
     if (file?.is_dir !== false) return fail(res, new Error('不能分享目录'), 400)
-    const data = issueHkFileShare({ secret, publicOrigin, path: filePath, size: file.size, modified: file.modified })
+    const data = issueHkFileShare({ site, secret, publicOrigin, path: filePath, size: file.size, modified: file.modified })
     res.json({ code: 200, message: 'success', data })
   } catch (e) {
     fail(res, e)
   }
+}
+app.post('/api/fs/hk-share', (_req, res) => {
+  res.set('Cache-Control', 'no-store')
+  return fail(res, new Error('阿里云香港已停止生成公开链接'), 410)
 })
+app.post('/api/fs/dmit-share', signFileShare('dmit', 'DMIT', 'DMIT'))
 
 const forward = (pathname) => async (req, res) => {
   try {
@@ -674,13 +686,19 @@ const transferJobs = new Map()
 const hkTransferJobs = new Map()
 const hkTransferRetention = 48 * 60 * 60 * 1000
 const hkTransferSourceRoots = new Set(['/115', '/cos', '/r2', '/feral', '/Emby-strm', '/baidu', '/quark'])
-let hkTransferClient
+const isDmitTransferDestination = (path) => classifyHkDestination(path, '/dmit')
+const directTransferClients = new Map()
 
-function getHkTransferClient() {
-  return hkTransferClient ??= createHkTransferClient({
-    baseUrl: process.env.WDM_HK_TRANSFER_URL,
-    token: process.env.WDM_HK_TRANSFER_TOKEN,
-  })
+function getDirectTransferClient(site) {
+  if (!directTransferClients.has(site)) {
+    const prefix = site === 'dmit' ? 'WDM_DMIT_TRANSFER' : 'WDM_HK_TRANSFER'
+    directTransferClients.set(site, createHkTransferClient({
+      baseUrl: process.env[`${prefix}_URL`],
+      token: process.env[`${prefix}_TOKEN`],
+      targetMount: site === 'dmit' ? '/dmit' : '/aliyun-hk',
+    }))
+  }
+  return directTransferClients.get(site)
 }
 
 function refreshHkTransfer(entry, job) {
@@ -696,7 +714,22 @@ function refreshHkTransfer(entry, job) {
 }
 
 function hkTransferView(entry, job) {
-  return { ...job, mode: entry.input.mode, route: 'hk', taskCount: 0, result: null }
+  return { ...job, mode: entry.input.mode, route: entry.site, taskCount: 0, result: null }
+}
+
+function rememberHkTransfer(entry, job) {
+  if (entry.finishedAt && job.state === 'running') return entry.job
+  entry.job = job
+  if (job.state !== 'running') entry.finishedAt ??= Date.now()
+  refreshHkTransfer(entry, job)
+  return job
+}
+
+function readHkTransfer(entry) {
+  return entry.pendingRead ??= Promise.resolve()
+    .then(() => getDirectTransferClient(entry.site).get(entry.input.id))
+    .then((job) => rememberHkTransfer(entry, job))
+    .finally(() => { entry.pendingRead = undefined })
 }
 
 async function runFsTransfer(job, { mode, src_dir, dst_dir, names }) {
@@ -734,30 +767,41 @@ app.post('/api/fs/transfer', async (req, res) => {
         !name || name === '.' || name === '..' || /[\\/\u0000-\u001f\u007f]/.test(name))) {
     return fail(res, new Error('参数不完整'), 400)
   }
-  let hkDestination
+  let site
   try {
-    hkDestination = classifyHkDestination(dst_dir)
+    if (classifyHkDestination(dst_dir)) site = 'hk'
+    else if (isDmitTransferDestination(dst_dir)) site = 'dmit'
   } catch (e) {
     return fail(res, e, 400)
   }
+  if (site === 'hk' && process.env.WDM_HK_TRANSFER_DISABLED === '1') {
+    return fail(res, new Error('香港直传已停用'), 409)
+  }
+  if (site === 'dmit') {
+    if (process.env.WDM_DMIT_TRANSFER_PENDING === '1' || !process.env.WDM_DMIT_TRANSFER_URL) {
+      return fail(res, new Error('DMIT 直传尚未开放，不会经 Vultr 中转'), 409)
+    }
+    if (mode === 'move') return fail(res, new Error('DMIT 直传仅支持复制，不能按版本安全删除源文件'), 409)
+  }
   const jobId = crypto.randomUUID()
-  if (hkDestination) {
+  if (site) {
+    const label = site === 'dmit' ? 'DMIT' : '香港'
     const sourceMount = `/${src_dir.split('/')[1] ?? ''}`
     if (!hkTransferSourceRoots.has(sourceMount)) {
-      return fail(res, new Error('该来源尚未通过香港直拉验收，不会回退到原传输链路'), 409)
+      return fail(res, new Error(`该来源尚未通过${label}直拉验收，不会回退到原传输链路`), 409)
     }
     const now = Date.now()
     for (const [id, entry] of hkTransferJobs) {
       if (now - entry.startedAt > hkTransferRetention) hkTransferJobs.delete(id)
     }
-    if (hkTransferJobs.size >= 2048) return fail(res, new Error('香港任务记录已满'), 503)
+    if (hkTransferJobs.size >= 2048) return fail(res, new Error(`${label}任务记录已满`), 503)
     const input = { id: jobId, mode, src_dir, dst_dir, names }
-    const entry = { input, startedAt: now, refreshed: false }
+    const entry = { input, site, startedAt: now, refreshed: false, submitting: true }
     hkTransferJobs.set(jobId, entry)
-    const response = () => res.json({ code: 200, message: 'success', data: { jobId, route: 'hk' } })
+    const response = () => res.json({ code: 200, message: 'success', data: { jobId, route: site } })
     let uncertain = false
     try {
-      const client = getHkTransferClient()
+      const client = getDirectTransferClient(site)
       let job
       try {
         job = await client.start(input)
@@ -767,12 +811,14 @@ app.post('/api/fs/transfer', async (req, res) => {
         // The first request may have been accepted before its response was lost.
         job = await client.start(input)
       }
-      refreshHkTransfer(entry, job)
+      rememberHkTransfer(entry, job)
       return response()
     } catch (e) {
       if (!uncertain) hkTransferJobs.delete(jobId)
       const error = uncertain ? new Error(`${e.message}；无法确认是否已接单（任务号 ${jobId}）`) : e
       return fail(res, error, e?.code === 'HK_TRANSFER_INPUT' ? 400 : 502)
+    } finally {
+      entry.submitting = false
     }
   }
   const job = { state: 'running', mode, message: '准备中…', taskCount: 0, result: null }
@@ -784,13 +830,53 @@ app.post('/api/fs/transfer', async (req, res) => {
   res.json({ code: 200, message: 'success', data: { jobId } })
 })
 
+app.get(['/api/fs/transfer/hk-tasks', '/api/fs/transfer/task-feed'], async (req, res) => {
+  res.set('Cache-Control', 'no-store')
+  const now = Date.now()
+  const combined = req.path.endsWith('/task-feed')
+  const entries = [...hkTransferJobs.values()].reverse().filter((entry) =>
+    (combined || entry.site === 'hk') && now - entry.startedAt <= hkTransferRetention &&
+      (!entry.finishedAt || now - entry.finishedAt < 30_000),
+  ).slice(0, 32)
+  const data = await Promise.all(entries.map(async (entry) => {
+    let statusUnavailable = false
+    if (!entry.finishedAt && !entry.submitting) {
+      try {
+        await readHkTransfer(entry)
+      } catch (error) {
+        if (error?.status === 404) {
+          entry.finishedAt = Date.now()
+          entry.job = { ...entry.job, state: 'error', message: error.message }
+        } else {
+          statusUnavailable = true
+        }
+      }
+    }
+    const { id, mode, names } = entry.input
+    const label = entry.site === 'dmit' ? 'DMIT' : '香港'
+    const { state = 'running', message = `等待${label}确认接单…`, processedBytes, totalBytes } = entry.job ?? {}
+    return {
+      id, mode, name: names.length === 1 ? names[0] : `${names[0]} (+${names.length - 1})`,
+      startedAt: entry.startedAt, state, message, processedBytes, totalBytes, statusUnavailable,
+      ...(entry.site === 'dmit' && { source: 'dmit', sampledAt: now, retrying: false }),
+    }
+  }))
+  if (combined) {
+    const samples = await Promise.all([
+      readDmitTransferStatus(path.join(ROOT, 'data', 'dmit-proxies-status.json'), 'proxies'),
+      readDmitTransferStatus(path.join(ROOT, 'data', 'dmit-bad-day-status.json')),
+    ])
+    data.push(...samples.filter(Boolean))
+  }
+  res.json({ code: 200, message: 'success', data })
+})
+
 app.get('/api/fs/transfer/:id', async (req, res) => {
   res.set('Cache-Control', 'no-store')
   const entry = hkTransferJobs.get(req.params.id)
   if (entry) {
     try {
-      const job = await getHkTransferClient().get(req.params.id)
-      refreshHkTransfer(entry, job)
+      const job = await readHkTransfer(entry)
       return res.json({ code: 200, message: 'success', data: hkTransferView(entry, job) })
     } catch (e) {
       return fail(res, e, e?.status === 404 ? 404 : 502)
@@ -803,10 +889,10 @@ app.get('/api/fs/transfer/:id', async (req, res) => {
 
 app.post('/api/fs/transfer/:id/cancel', async (req, res) => {
   const entry = hkTransferJobs.get(req.params.id)
-  if (!entry) return fail(res, new Error('香港任务不存在或已过期'), 404)
+  if (!entry) return fail(res, new Error('直传任务不存在或已过期'), 404)
   try {
-    const job = await getHkTransferClient().cancel(req.params.id)
-    refreshHkTransfer(entry, job)
+    const job = await getDirectTransferClient(entry.site).cancel(req.params.id)
+    rememberHkTransfer(entry, job)
     res.json({ code: 200, message: 'success', data: hkTransferView(entry, job) })
   } catch (e) {
     fail(res, e, [404, 409].includes(e?.status) ? e.status : 502)
@@ -843,7 +929,9 @@ app.get('/api/admin/storages', async (_req, res) => {
   try {
     const { status, json } = await olGetJson('/api/admin/storage/list')
     for (const storage of json?.data?.content ?? []) {
-      if (storage.mount_path === STRM_MOUNT) storage.addition = '{}'
+      if (storage.mount_path === STRM_MOUNT || storage.mount_path === '/dmit') {
+        storage.addition = '{}'
+      }
     }
     res.status(status).json(json)
   } catch (e) {
@@ -2507,7 +2595,14 @@ app.post('/api/rclone/transfer', async (req, res) => {
     return fail(res, new Error('参数不完整'), 400)
   }
   try {
-    if (classifyHkDestination(dstDir) || classifyHkDestination(dstMount)) {
+    const hkDestination = [dstDir, dstMount].some((target) => classifyHkDestination(target))
+    if (hkDestination && process.env.WDM_HK_TRANSFER_DISABLED === '1') {
+      return fail(res, new Error('香港直传已停用'), 409)
+    }
+    if ([dstDir, dstMount].some(isDmitTransferDestination)) {
+      return fail(res, new Error('DMIT 目标请使用普通复制，不会经 Vultr 中转'), 409)
+    }
+    if (hkDestination) {
       return fail(res, new Error('香港目标仅支持普通复制或移动，请使用香港直拉任务'), 400)
     }
   } catch (e) {

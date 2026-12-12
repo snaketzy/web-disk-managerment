@@ -7,53 +7,57 @@ import { pipeline } from 'node:stream/promises'
 import { pathToFileURL } from 'node:url'
 
 const ttl = 24 * 60 * 60
-const route = '/hk-share/'
+const profiles = {
+  hk: { mount: '/aliyun-hk/', route: '/hk-share/', domain: 'wdm-hk-file-share-v1:' },
+  dmit: { mount: '/dmit/', route: '/dmit-share/', domain: 'wdm-dmit-file-share-v1:' },
+}
 const seconds = (ms) => Math.floor(ms / 1000)
 const now = () => seconds(Date.now())
 
-function safeParts(path) {
-  if (typeof path !== 'string' || Buffer.byteLength(path) > 2048 || !path.startsWith('/aliyun-hk/')) return null
-  const parts = path.slice('/aliyun-hk/'.length).split('/')
+function safeParts(path, profile) {
+  if (typeof path !== 'string' || Buffer.byteLength(path) > 2048 || !path.startsWith(profile.mount)) return null
+  const parts = path.slice(profile.mount.length).split('/')
   return parts.every((part) => part && part !== '.' && part !== '..' && !part.startsWith('.wdm-') &&
     !/[\\\x00-\x1f\x7f]/.test(part) && Buffer.byteLength(part) <= 255) ? parts : null
 }
 
-export const isHkShareFilePath = (path) => safeParts(path) !== null
+export const isHkShareFilePath = (path, site = 'hk') => safeParts(path, profiles[site]) !== null
 
 function signingKey(secret) {
   if (typeof secret !== 'string' || !/^[0-9a-f]{64}$/i.test(secret)) throw new Error('Invalid Hong Kong share key')
   return Buffer.from(secret, 'hex')
 }
 
-const signature = (key, payload) => createHmac('sha256', key)
-  .update('wdm-hk-file-share-v1:').update(payload).digest()
+const signature = (key, payload, profile) => createHmac('sha256', key)
+  .update(profile.domain).update(payload).digest()
 
-export function issueHkFileShare({ secret, publicOrigin, path, size, modified, clock = now }) {
+export function issueHkFileShare({ secret, publicOrigin, path, size, modified, clock = now, site = 'hk' }) {
+  const profile = profiles[site]
   const key = signingKey(secret)
   const origin = new URL(publicOrigin)
   if (origin.protocol !== 'https:' || origin.href !== `${origin.origin}/`) throw new Error('Invalid public share origin')
   const mtime = seconds(Date.parse(modified))
-  if (!safeParts(path) || !Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(mtime)) {
+  if (!safeParts(path, profile) || !Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(mtime)) {
     throw new Error('Invalid Hong Kong file metadata')
   }
   const expires = clock() + ttl
   const payload = Buffer.from(JSON.stringify([path, size, mtime, expires])).toString('base64url')
   return {
-    url: `${origin.origin}${route}${payload}.${signature(key, payload).toString('base64url')}`,
+    url: `${origin.origin}${profile.route}${payload}.${signature(key, payload, profile).toString('base64url')}`,
     expiresAt: new Date(expires * 1000).toISOString(),
   }
 }
 
-function verifiedShare(key, value, time) {
-  if (typeof value !== 'string' || value.length > 6500) return null
-  const m = /^\/hk-share\/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(value)
+function verifiedShare(key, value, time, profile) {
+  if (typeof value !== 'string' || value.length > 6500 || !value.startsWith(profile.route)) return null
+  const m = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(value.slice(profile.route.length))
   if (!m) return null
   const provided = Buffer.from(m[2], 'base64url')
-  if (provided.toString('base64url') !== m[2] || !timingSafeEqual(provided, signature(key, m[1]))) return null
+  if (provided.toString('base64url') !== m[2] || !timingSafeEqual(provided, signature(key, m[1], profile))) return null
   try {
     const [path, size, mtime, expires] = JSON.parse(Buffer.from(m[1], 'base64url').toString('utf8'))
     if (!Number.isSafeInteger(expires) || expires <= time || expires > time + ttl) return null
-    const parts = safeParts(path)
+    const parts = safeParts(path, profile)
     if (!parts || !Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(mtime)) return null
     return { parts, size, mtime }
   } catch {
@@ -91,7 +95,8 @@ function parseRange(value, size) {
   return start <= end ? { start, end, partial: true } : null
 }
 
-export function createHkFileShareHandler({ secret, root, clock = now, openFile = openHkShareFile }) {
+export function createHkFileShareHandler({ secret, root, clock = now, openFile = openHkShareFile, site = 'hk' }) {
+  const profile = profiles[site]
   const key = signingKey(secret)
   if (!root || !isAbsolute(root) || resolve(root) !== root || root === '/') throw new Error('Invalid Hong Kong share root')
   return async (req, res) => {
@@ -103,7 +108,7 @@ export function createHkFileShareHandler({ secret, root, clock = now, openFile =
       res.setHeader('Allow', 'GET, HEAD')
       return stop(405)
     }
-    const verified = verifiedShare(key, req.url, clock())
+    const verified = verifiedShare(key, req.url, clock(), profile)
     if (!verified) return stop(404)
     let file
     try {
@@ -139,6 +144,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const port = Number(process.env.HK_FILE_SHARE_PORT || '3082')
   if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new Error('Invalid Hong Kong share port')
   const serve = createHkFileShareHandler({
+    site: process.env.WDM_FILE_SHARE_SITE || 'hk',
     secret: process.env.HK_FILE_SHARE_SECRET,
     root: process.env.HK_FILE_SHARE_ROOT,
   })

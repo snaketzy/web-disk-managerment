@@ -597,7 +597,12 @@ export default function MountManager() {
               </span>
               <span className="mc-remark">{s.remark}</span>
               <span className="mc-actions">
-                <button className="ico" onClick={() => startEdit(s)}>
+                <button
+                  className="ico"
+                  disabled={s.mount_path === '/dmit'}
+                  title={s.mount_path === '/dmit' ? 'DMIT 连接配置由服务端管理' : undefined}
+                  onClick={() => startEdit(s)}
+                >
                   编辑
                 </button>
                 <button className="ico" onClick={() => void doToggle(s)}>

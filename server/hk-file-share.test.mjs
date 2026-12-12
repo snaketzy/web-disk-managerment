@@ -13,7 +13,7 @@ const name = '測試片段.mp4'
 const text = '0123456789'
 const now = 1_800_000_000
 
-async function fixture(t) {
+async function fixture(t, site = 'hk') {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'wdm-hk-share-'))
   const diskPath = join(root, name)
   await writeFile(diskPath, text)
@@ -21,11 +21,12 @@ async function fixture(t) {
   let time = now
   let opens = 0
   const issue = (changes = {}) => issueHkFileShare({
-    secret, publicOrigin, path: `/aliyun-hk/${name}`, size: info.size, modified: info.mtime.toISOString(),
+    secret, publicOrigin, site, path: `/${site === 'dmit' ? 'dmit' : 'aliyun-hk'}/${name}`,
+    size: info.size, modified: info.mtime.toISOString(),
     clock: () => now, ...changes,
   })
   const handler = createHkFileShareHandler({
-    secret, root, clock: () => time,
+    secret, root, site, clock: () => time,
     openFile: async (base, parts) => {
       opens++
       return process.platform === 'linux' ? openHkShareFile(base, parts) : open(join(base, ...parts), 'r')
@@ -48,6 +49,26 @@ test('only canonical Hong Kong file paths can be signed', () => {
     '/aliyun-hk-backup/a', '/cos/a', '/aliyun-hk/../a', '/aliyun-hk/nested\\a', '/aliyun-hk/a\nb']) {
     assert.equal(isHkShareFilePath(path), false, path)
   }
+})
+
+test('DMIT serves its own files and rejects Hong Kong URLs on both routes', async (t) => {
+  const dmit = await fixture(t, 'dmit')
+  const hk = await fixture(t)
+  assert.ok(isHkShareFilePath(`/dmit/nested/${name}`, 'dmit'))
+  for (const path of ['/dmit', '/dmit-backup/a', '/dmit/../a', '/dmit/.wdm-private/a', `/aliyun-hk/${name}`]) {
+    assert.equal(isHkShareFilePath(path, 'dmit'), false, path)
+  }
+  const { url } = dmit.issue()
+  assert.equal(new URL(url).pathname.startsWith('/dmit-share/'), true)
+  const range = await dmit.request(url, { headers: { Range: 'bytes=2-4' } })
+  assert.equal(range.status, 206)
+  assert.equal(await range.text(), '234')
+  const hkUrl = hk.issue().url
+  assert.equal((await dmit.request(hkUrl)).status, 404)
+  assert.equal((await dmit.request(hkUrl.replace('/hk-share/', '/dmit-share/'))).status, 404)
+  assert.equal((await hk.request(url.replace('/dmit-share/', '/hk-share/'))).status, 404)
+  assert.equal(dmit.opens(), 1)
+  assert.equal(hk.opens(), 0)
 })
 
 test('signed URL streams an attachment for 24 hours without login', async (t) => {

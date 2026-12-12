@@ -1,0 +1,22 @@
+[Unit]
+Description=WDM DMIT signed file download
+After=network.target
+
+[Service]
+User=wdm-dmit-files
+Group=wdm-dmit-files
+EnvironmentFile=/etc/wdm-dmit-share.env
+Environment=WDM_FILE_SHARE_SITE=dmit
+Environment=HK_FILE_SHARE_ROOT=/srv/wdm-dmit/files
+ExecStart=/usr/local/lib/wdm-dmit-share/node /usr/local/lib/wdm-dmit-share/hk-file-share.mjs
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

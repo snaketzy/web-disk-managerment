@@ -77,7 +77,7 @@ export interface FsTransferJob {
   state: 'running' | 'done' | 'error' | 'canceled'
   mode: 'copy' | 'move'
   message: string
-  route?: 'hk'
+  route?: 'hk' | 'dmit'
   processedBytes?: number
   totalBytes?: number | null
   published?: boolean

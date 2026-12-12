@@ -1653,6 +1653,27 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 已完成：只在生产基线上叠加索引键模块和接线；生产 Node 验证 3 项通过。SQLite 备份至 `/opt/web-disk-manager.locator-v2.dc85uZcy/before.sqlite`，旧后端同目录 `before-index.mjs`，保留旧键和原索引时间，未重扫。
 - 已完成：WDM 重启后公网首页 `200`、未解锁 `401`、解锁后末级目录 1,989 个、全部条目 101,954 条、重复 5,546 组。SQLite 完整性通过，未发布前端或其他模块，未提交 Git。
 
+### 手动更新指定目录
+
+- 约定：目录结果行提供「更新此目录」，POST `action: update-directory` 携带 `path`，仅刷新所选目录子树；「更新索引」仍为全量。
+- 维护：执行者逐文件更新本节；验证完成为提交检查点，未经授权不提交、不部署。
+- 已完成：`server/file-location.mjs`（目录验证与任务错误状态）。
+- 已完成：`server/index.mjs`（局部刷新接口）。
+- 已完成：`src/components/FileLocation.tsx`（目录行按钮）。
+- 已完成：`src/styles.css`（操作列）。
+- 已完成：`server/file-location.test.mjs`（接口与扫描隔离用例）。
+- 已完成：`docs/文件定位-索引方案.md`（第 4、5 节）。
+- 已完成：索引相关测试 8 项及 `npm run build` 通过；用模拟数据在浏览器确认仅目录行显示按钮、扫描时显示进度并禁用按钮、完成后自动刷新列表。未访问实盘。
+
+### Vultr 文件定位全量定时扫描
+
+- 约定：北京时间每日 01:00、09:00、17:00；只扫描 `/123pan`；复用生产 WDM 回环索引 API；忙则跳过，不补跑错过的时段。
+- 维护：执行者逐文件更新本节；验证并启用为检查点，未经授权不提交。
+- 已完成：`scripts/wdm-file-location-scan.mjs`。
+- 已完成：`scripts/wdm-file-location-scan.service`。
+- 已完成：`scripts/wdm-file-location-scan.timer`。
+- 已完成：Vultr 安装并启用 `wdm-file-location-scan.timer`；systemd 配置校验与回环鉴权只读预检通过，索引已初始化且空闲。下次触发为北京时间 2026-12-13 09:00；服务尚未执行，未重启 WDM、未手动扫盘、未提交。
+
 ## Emby 分类管理
 
 - 维护：执行者每完成一个文件立即更新此节；验证完成为提交检查点，未经授权不提交、不部署。
@@ -1843,3 +1864,129 @@ strm 内容放**自建接口** `/api/stream/resolve`（接口间接层，形态 
 - 已上線：香港 `wdm-hk-file-share.service` 只在 `127.0.0.1:3082` 讀檔，`scripts/wdm-hk-file-share.caddy` 只代理 `/hk-share/*`。Vultr 簽發 API 已發布，前端已原子切換至 `index-4G66MKa3.js`。
 - 生產驗收完成：24 小時效期、中文附件名、免登入完整下載與 Range、篡改和未簽名拒絕；WDM 匿名簽發及 aMule 首頁仍回 401 並保留登入提示，目錄和其他掛載不可簽發。服務日誌未見驗收用簽名 URL。瀏覽器以生產前端產物和模擬 API 確認：COS 不顯示按鈕，香港目錄不可用，香港單檔顯示分享對話框。樣本及重複的暫存密鑰已清理。
 - 回滾備份：香港 `/root/wdm-hk-share.0RfKHK/Caddyfile.before`、Vultr `/opt/web-disk-manager/.hk-share-stage.YpjjlN`。WDM `.env` 使用 `HK_FILE_SHARE_SECRET`、`HK_FILE_SHARE_ORIGIN`；香港 `/etc/wdm-hk-file-share.env` 使用配對簽名密鑰、`HK_FILE_SHARE_ROOT`、`HK_FILE_SHARE_PORT`。未提交。
+
+### 香港直拉底部進度
+
+- 約定：底部任務列顯示香港直拉容量、狀態與百分比，不改資料路線或任務權限。
+- 已完成：`server/index.mjs`（`GET /api/fs/transfer/hk-tasks`，共用單任務查詢，終態短暫保留）、`src/features/fs/api.ts`（輪詢端點）、`src/components/TaskBar.tsx`（香港進度及詳情）、`server/hk-transfer-routing.test.mjs`（列表進度、終態和暫時失聯）。29 項回歸通過；隔離發版建置成功；模擬瀏覽器實測底部進度與展開詳情顯示 50% 和 6.0 / 12.0 GB。
+- 由執行者逐檔更新；完成測試與上線核對後為交付檢查點，未獲同意不提交。
+- 已上線：等《Proxies》19,311,607,254 位元組完整落盤且香港暫存清空才重啟 Vultr WDM，香港執行端未重啟。生產前端 `index-Di9k4-zf.js`，回滾備份 `/opt/web-disk-manager/.hk-taskbar-stage.KHjKjl`。任務列表回環 200、公網匿名 401；已確認 WDM 香港列表可見《Proxies》。本次前端動態進度以模擬資料驗證，未重傳使用者檔案。未提交。
+- 传输速率已上线：`src/components/TaskBar.tsx` 按相邻轮询的字节差显示香港直拉的近期速率，首笔、失联或进入校验时不显示旧速率。隔离构建通过，浏览器用模拟数据验证约 10 MB/s。生产前端 `index-B_BB2mb4.js`，回滚备份 `/opt/web-disk-manager/.hk-speed-stage.4rJMvh`；未重启 WDM 或香港执行端，未提交。
+
+### 115 手动刷新
+
+- 约定：仅 `/115` 及子目录的手动刷新、`F3` 使用 `refresh=1`；普通浏览、自动刷新和其他挂载不变。
+- 已完成：`src/features/fs/api.ts`（强制刷新请求并校验业务状态）、`src/components/Panel.tsx`（按钮与 F3 共用刷新逻辑，更新对应目录视图）。隔离构建通过；浏览器模拟验证 115 普通访问用 `refresh=0`，按钮和 F3 均用 `refresh=1` 并更新显示，COS 刷新仍用 `refresh=0`。
+- 已上线：Vultr 前端 `index-B2NsNYDl.js`，回滚备份 `/opt/web-disk-manager/.refresh115-stage.NgtNko`。未重启服务，未提交。
+
+### DMIT 独立 115 下载
+
+- 约定：单次下载《Bad Day》，仅 DMIT 请求 115 并落盘；Vultr 只作为 SSH 管理跳板，不复用现有会话，不更改香港或 WDM 路由。
+- 已完成：校验 DMIT SSH 与磁盘，约 27.9 GB 可用；源文件 14,972,033,306 字节，有 SHA-1。原生产直链在 DMIT 返回 403，未启动下载。
+- 已完成：DMIT 独立 `qandroid` 扫码状态 2，凭据仅在 DMIT；隔离 OpenList v4.2.10 仅监听 `127.0.0.1:15244`，1 MiB Range 试读 1.21 秒。
+- 首次下载失败：`wdm-dmit-115-bad-day.service` 因读取超时留下 2,705,292,756 字节私有残片。其后 `wdm-dmit-115-bad-day-resume.service` 核对断点并续传，已完整落盘 14,972,033,306 字节并通过 SHA-1 校验；成品仍不在 `/dmit` 挂载。
+
+### DMIT 挂载和公开分享
+
+- 已确认：`/dmit` 只挂载可写成品目录；DMIT 公网 IP `191.222.217.24:8443` 提供 24 小时签名单文件下载，不经过 Vultr。授权、工具与残片不进入挂载。
+- 已写入 `server/hk-file-share.mjs`：DMIT 独立路径和签名域，香港旧签名保留；`server/index.mjs`：独立 DMIT 签发端点；`src/features/fs/api.ts`：按站点选择签发端点。进行中：`src/components/Panel.tsx`；其后为部署验收。由执行者逐文件更新；公网 Range 和原香港分享回归通过后为交付检查点，不提交。
+- 已写入 `src/components/Panel.tsx` 和 `scripts/wdm-dmit-share.caddy`，本地构建通过；生产 OpenList `/dmit` 已注册，回环列表 200，SFTP 专用 chroot 和来源限制已验证。DMIT 下载失败的 2,705,292,756 字节残片未进入挂载。进行中：HTTPS、生产签发和前端发布。
+- 已写入 `scripts/wdm-dmit-share.service`（回环、只读沙箱）和 `scripts/wdm-dmit-https.service`（公网 TLS 网关）；隔离生产前端产物 `index-CZYiX970.js` 已构建。
+- `server/index.mjs` 已本地隐藏 `/dmit` 的存储 `addition`；生产核对发现旧版管理列表确实返回私钥字段，未读取或回显字段值。`src/components/MountManager.tsx` 已禁用网页编辑 DMIT 连接配置，保留启停及删除。
+- `server/hk-file-share.test.mjs` 已加入 DMIT Range 和两站签名隔离用例；最小生产前端已重建为 `index-WReQ2N3P.js`，尚未切换。
+- DMIT Linux 7 项回归通过；Caddy `v2.11.9` 原传输完成并通过 SHA-256。`wdm-dmit-share` 和 `wdm-dmit-https` 已启用，`3082` 仅回环；Let's Encrypt IP 证书签发成功，公网 `8443` 严格验证证书并拒绝无签名请求。Vultr 私有发布暂存 `.dmit-share-stage.BQq7Az`，尚未切换 WDM。
+- 已上线：确认香港无运行中任务后发布最小 WDM 后端补丁并重启，生产 `/dmit` 存储配置已脱敏；前端原子切换至 `index-WReQ2N3P.js`。私有回滚备份在 `/opt/web-disk-manager/.dmit-share-stage.BQq7Az`，冗余签名密钥已清理。
+- 生产验收：DMIT 可通过 WDM 上传、改名、删除；签发 24 小时链接，公网免登录完整下载、HEAD 和 Range 均通过，篡改签名返回 404，匿名 WDM 签发返回 401，错误挂载返回 400。`80` 普通请求 404，公网 `3082` 无法连接。香港分享同样通过签发和公网下载回归；两地验收样本已清理。隔离浏览器确认 DMIT 单文件可打开分享对话框，COS 不显示按钮。未提交。
+
+### DMIT 115 传输进度
+
+- 已确认：上线 WDM 底栏只读状态；DMIT 下载文件、凭据、公开分享和香港传输不变。首个接入任务为《Bad Day》，已在 DMIT 校验长度与 SHA-1 并落盘，未移入 `/dmit`。
+- 已写入：`scripts/wdm-dmit-bad-day-status.py`（固定任务状态采集，原子缓存，终态结束采集）、`server/dmit-transfer-status.mjs`（快照校验、失联标记和 24 小时保留）、`server/index.mjs`（新增 `GET /api/fs/transfer/task-feed`，旧香港端点不变）、`src/features/fs/api.ts`（按来源区分任务数据）、`src/components/TaskBar.tsx`（DMIT 和香港各自显示进度；按采样字节差测速）、`server/dmit-transfer-status.test.mjs`（状态快照测试）。
+- 已上线并验证：隔离生产构建 `index-CQmhInLE.js`；回归 15 项通过，1 项 Linux 专属测试本机跳过。隔离浏览器验证模拟实时速率 `10.00 MB/s`、重试隐藏速率、完成显示 100%。生产回环接口返回真实完成状态和 SHA-1 通过，公网匿名访问返回 401。
+- 范围：只接入《Bad Day》这次独立下载；未自动接入其他 DMIT 任务。采集在终态退出，没有新增常驻 SSH 进程；未重启 DMIT 下载服务或移动成品。Vultr 私有回滚备份 `/opt/web-disk-manager/.dmit-status-stage.IRLTc6`。未提交。
+- 维护：执行者逐文件更新；快照、前端速率和生产鉴权通过后交付；未经明确同意不提交。
+
+### DMIT Bad Day 成品接入
+
+- 用户确认仅挂载已完成子目录，不挂载 `/srv/wdm-downloads` 根目录。DMIT `/etc/fstab` 持久绑定 `/srv/wdm-downloads/bad-day` 至 `/srv/wdm-dmit/files/bad-day`，已核对为同一原文件，无复制；工具和其他任务目录不进入挂载。回滚备份：`/root/fstab.wdm-bad-day.slBNup`。
+- 已验收：WDM 刷新 `/dmit/bad-day` 可列出 14,972,033,306 字节成品；真实签发和 DMIT 公网 HTTPS 单字节 Range `206` 通过。未重启分享服务，未提交。
+
+### 直传目标迁移至 DMIT
+
+- 用户要求各网盘直传切换 DMIT、对齐 Vultr 的 Node/npm、关闭香港直传。保留两地挂载与公开分享，源逐项验收，失败不得回退 Vultr，未经确认不提交。执行者逐文件维护本节；生产路由及分源验收为交付检查点。
+- 已完成：香港直传执行端与 Vultr 专用控制隧道停用，停机前无活动连接或暂存任务；香港挂载列表正常，分享进程仍运行。
+- 已完成：DMIT `/opt/wdm-node-v24.22.1` 安装与 Vultr 一致的 Node `v24.22.1`、npm/npx `11.19.1`，Node SHA-256 一致，分享服务未替换。
+- `server/index.mjs` 显式拦截已发布并验证：香港停用，DMIT 未就绪时不回退，两个挂载仍可列表。WDM 回滚备份 `/opt/web-disk-manager/.dmit-transfer-stage.5RbaEe`。
+- `server/hk-transfer-routing.test.mjs` 已增加复制、移动及 rclone 不绕回 Vultr 的迁移期开关测试；相关 17 项通过。DMIT 初始可用空间约 12 GB。
+- `server/hk-transfer-worker.mjs` 已支持显式选择 `/dmit` 为唯一目标，默认香港契约不变；两地目标均禁止作为执行器本机源。进行中：DMIT 执行端验收；未开始：逐源授权和生产切换。
+- `server/hk-transfer-worker.test.mjs` 已覆盖 DMIT 目标隔离、拒绝相似路径及文件发布。
+- 用户确认：保留 DMIT 的独立 115 授权；其余已验收来源复用香港专用授权，不动 Vultr 生产凭据。遇到绑定 IP 或不可迁移的来源，改用 DMIT 专用授权；123 未有独立凭据，不共用生产授权。
+- `scripts/wdm-dmit-openlist.service` 已部署、启用并回环 `ping` 通过：独立非 root 账号及私有持久状态；从 DMIT 原隔离实例迁移 115 授权，原 `/source` 映射改为 `/115`，停止原临时 OpenList 以免两实例刷新同一会话。
+- 香港专用五个来源已转入 DMIT，香港隔离 OpenList 已关闭避免重复刷新。DMIT 本机实测 `/115`、`/cos`、`/r2`、`/feral`、`/baidu`、`/quark` 列表返回 200；尚未完成小样本复制。`/Emby-strm` 需要来源 IP 限定的独立只读密钥。
+- `scripts/wdm-dmit-transfer-worker.service` 已部署并启用：回环控制面 `3071`，匿名 401，目标及私有暂存同盘且暂存在 SFTP 挂载外。
+- `scripts/68-wdm-strm-dmit-readonly.conf` 已部署至 Emby 源站，通过 `sshd -t`，只允许 DMIT 来源使用独立只读密钥，原主站和香港规则未改。
+- `scripts/97-wdm-dmit-control.conf` 已写入：Vultr 专用来源，禁止 SSH 会话及其他转发，只准转发 DMIT `127.0.0.1:3071`。Emby STRM 已通过 DMIT 严格主机校验 SFTP 并在隔离 OpenList 注册。
+- `scripts/wdm-dmit-control.service` 已写入：Vultr 本机 `3072` 仅转发 DMIT 控制面。
+- 七个实盘来源均通过 DMIT 工作端小样本完整复制并核对目标大小：115（2,974 B）、COS（155 B）、R2（4 B）、Feral（33 B）、Emby STRM（124 B）、百度（57,470 B）、夸克（248,789 B）。样本清理完成，尚未切 WDM 生产路由。
+- `server/hk-transfer-client.mjs` 已支持按站点校验目标和显示 DMIT 任务文案；默认香港契约不变。
+- `scripts/97-wdm-dmit-control.conf`、`scripts/wdm-dmit-control.service` 已部署；Vultr `3072` 到 DMIT `3071` 认证边界返回 401，SSH 无会话权限、其他转发明确不准。
+- `server/index.mjs` 已在本地接入 DMIT 独立派单、任务状态和取消；只复制已验收来源，未启用时不回退，香港直传仍关。尚未切换生产。
+- `src/types.ts` 已登记 DMIT 任务路由标识。
+- `src/features/fs/api.ts` 已兼容新 DMIT 复制任务和旧单次下载快照。
+- `src/components/Panel.tsx` 已接入 DMIT 的进度、状态重试和通用直传取消提示。
+- `src/components/TaskBar.tsx` 已区分 DMIT 复制和原单次下载。
+- `server/hk-transfer-routing.test.mjs` 已增加 DMIT 独立派单、进度、取消及 123/移动不回退测试。
+- `server/hk-transfer-worker.mjs` 新增 DMIT 下载前磁盘容量检查，计划保留至少 1 GiB，空间不足在读取文件内容前拒绝。
+- `server/hk-transfer-client.mjs` 已映射目标空间不足提示。
+- 已上线：生产后端仅更新任务路由、客户端和防绕行入口；Vultr `3072` 只传派单、状态及取消，DMIT 本机 OpenList 读源并校验后发布。前端原子切换 `index-ai63yZWW.js`，私有回滚备份 `/opt/web-disk-manager/.dmit-direct-release.5I0mfA`。香港旧 worker、隧道和独立 OpenList 保持停用，香港文件挂载及公开分享保留。
+- 交付验收：相关自动化测试 35 项通过，隔离生产构建通过，浏览器模拟看见 DMIT 直拉进度和容量。真实 WDM `/cos` 到 `/dmit` 复制 206 字节，验收了 DMIT 任务列、实际目标大小及清理；公网匿名签发任务返回 401。123 缺少独立授权、真实移动缺少按版本安全删除，均返回 409；香港目标返回停用，任何失败不回退 Vultr。未提交。
+
+### 关闭香港公开链接签发
+
+- 范围：关闭 `/aliyun-hk` 及其子目录的新链接生成，原链接按原有效期到期，香港挂载、DMIT 分享、123 直链不变。执行者逐文件更新；生产验收为检查点，未经确认不提交。
+- `server/index.mjs` 已改为香港签发端点返回 410，不查询文件或签名。进行中：前端及最小生产发布。
+- `src/features/fs/api.ts` 已移除香港签发请求，保留 DMIT 签发。
+- `src/components/Panel.tsx` 已隐藏香港的链接生成入口，DMIT 专用入口不变。
+- 已上线：生产香港签发返回 410，香港挂载正常、旧下载服务继续运行。前端切换至 `index-jaS4jS89.js`，隔离浏览器验证香港无生成按钮、DMIT 保留按钮；生产 DMIT 临时样本签发及公网 Range 206 通过，样本已清理。回滚备份 `/opt/web-disk-manager/.hk-share-off.SrUllD`；未提交。
+
+### DMIT Proxies 手动续传
+
+- 用户确认保留残片并续传。原任务 `4561914d-bdde-48f7-a5dd-01354390b748` 已用 DMIT 同盘硬链接保住 5,264,789,038 字节，私有目录 `/srv/wdm-dmit-rescue/proxies-4561914d`。已在 DMIT 找到 115 同名源，19,311,607,254 字节且提供 SHA-1。
+- 临时脚本 `/tmp/wdm-dmit-proxies-resume.py` 已写入并部署到 DMIT 私有目录。115 返回 `206`，已比对断点前 64 KiB；原任务已进入 `error` 终态，私有残片是唯一剩余链接，最终断点 5,264,793,134 字节。已启动独立 `wdm-dmit-proxies-resume.service`，按短范围重试，完成后校验长度和 SHA-1，再无覆盖发布到 `/dmit`。执行者逐项更新，未经确认不提交。
+- 成品验收完成：续传服务以状态 0 退出，日志确认 19,311,607,254 字节和 SHA-1 校验通过；已发布到 `/dmit` 根目录，WDM 强制刷新和普通列表均能列出完整文件。
+
+### DMIT 续传底栏显示
+
+- 用户要求底栏显示续传；复用私有只读状态快照，独立显示 Proxies 已传、速率、重试及校验结果。不重启 DMIT 下载，不改 115 下载机制。执行者逐文件回填；生产底栏验收是检查点，未经明确同意不提交。
+- `server/dmit-transfer-status.mjs` 已加固定 Proxies 配置，避免从状态文件接收任意任务名或大小。进行中：状态采集；未开始：发布。
+- `scripts/wdm-dmit-bad-day-status.py` 已扩展固定任务白名单，按原子快照采集 Proxies、兼容旧 Bad Day 调用，终态停止轮询。
+- Vultr 只读采集 `wdm-dmit-proxies-status.service` 已启动；`server/index.mjs` 本地已将 Proxies 与原任务状态合并到统一任务流，尚未切换生产。
+- `src/features/fs/api.ts` 已添加续传状态标识。
+- `src/components/TaskBar.tsx` 已添加独立「DMIT 续传」进度，显示文件名、百分比、容量、速率及重试/终态。
+- `server/dmit-transfer-status.test.mjs` 已增加 Proxies 标识、字节边界及 SHA-1 终态测试。
+- 已上线：WDM 前端 `index-D66DBZ-T.js`，回滚备份 `/opt/web-disk-manager/.proxies-status-stage.MF5ziu`。相关测试 12 项通过，隔离浏览器验证续传和普通直拉同时可见；生产任务流实测显示重试后恢复增长，最新采样 11,786,598,089 字节。匿名访问 401；未重启 DMIT 下载，未提交。
+
+### Feral 到 DMIT 原生 SFTP
+
+- 约定：仅 `/feral` 到 `/dmit` 的复制文件流改走 DMIT 原生 SFTP，保留 OpenList 元数据、既有校验/发布/进度和其他来源；不实现通用断点续传。执行者逐文件更新，真实样本通过后为发布检查点；不提交，不打断活动复制。
+- 同文件 4 MiB 对照：原生 813.9 KiB/s，OpenList 285.2 KiB/s，SHA-256 相同。
+- 已写入：`server/dmit-feral-sftp.mjs`，固定 Feral 端点、使用本机凭据与已知主机记录、可取消流式读取。
+- 已写入：`server/hk-transfer-worker.mjs`，只对 DMIT Feral 复制切换读流，单任务上限 6 小时，其余保持 1 小时。
+- 已写入：`scripts/wdm-dmit-transfer-worker.service`，独立 systemd 凭据，仅新增 Feral 固定地址出站许可。
+- 已写入：`server/hk-transfer-worker.test.mjs`，覆盖 Feral 专用路由、失败不回退、相似挂载隔离和子进程失败。定向回归 27 项通过。
+- 隔离验收完成：DMIT 暂存 `/usr/local/lib/wdm-dmit-transfer/.feral-release.g8074S`，与本地三文件 SHA-256 一致。已在 DMIT 私有配置中使用既有 Feral 授权和经历史指纹核对的 SSH 主机密钥。临时 systemd 服务使用实际生产沙箱，复制真实 33 字节样本并核对 SHA-256、匿名 401、暂存清空；临时服务和样本已撤销。
+- 已切换生产：用户明确同意取消旧任务、切换并重发。旧任务 `1d3fcfe3-47d8-4c67-bfaf-37c1d6c5cef9` 已确认 `canceled`（189,595,648 字节，未发布、暂存已清空）。只重启 DMIT 执行端，匿名仍返回 401；未重启 Vultr 或 OpenList。DMIT 回滚备份 `/root/wdm-dmit-feral-rollback.KhZUoQ`。
+- 已从生产 WDM 重发 `/feral/电影频道合集53/西柏坡.ts` 到 `/dmit` 根目录，新任务 `5d5353dd-4cf3-42b7-a43f-b4adfb6158aa`。DMIT 实测 `curl` 套接字直连 Feral SFTP；生产任务流 9 秒从 19,468,288 增至 38,096,896 / 4,276,361,552 字节（约 1.97 MiB/s）。切换和派单验收完成，文件仍在传输，尚未验收整文件成品。未提交。
+- 单连接并发对照完成：在生产复制仍运行时，从 DMIT 每次只开一条测速连接，反复读取《西柏坡.ts》偏移 64 MiB 起的同一段 24 MiB，七份样本 SHA-256 一致。OpenSSH 请求数 × 读块纯读取：64 × 32 KiB 为 5.88 / 4.76 MiB/s，128 × 32 KiB 为 6.90，64 × 64 KiB 为 6.89，128 × 64 KiB 为 6.87；后三组含建连约 4.0–4.1 MiB/s。生产 curl 前后含建连均为 1.64 MiB/s，原任务持续增长。建议用 64 × 64 KiB 做更大样本验证；未改生产配置。
+- 八路连接对照完成：OpenSSH 每路 64 请求 × 64 KiB，读取《西柏坡.ts》偏移 64 MiB 起的同一段 64 MiB；按 1/8/1 路顺序，八路每隔 0.45 秒建连、就绪后同步读取八个不重叠范围。纯读取 8.84 / 20.51 / 8.88 MiB/s，含建连 6.64 / 7.42 / 6.72 MiB/s；三份样本 SHA-256 一致、未落盘，测试连接已关闭，生产复制继续运行。未改生产。短样本无法确认长时间吞吐，生产并发选择前建议用更长样本对照 1、4、8 路。
+- 512 MiB 对照完成：每路固定 64 请求 × 64 KiB，仍从《西柏坡.ts》偏移 64 MiB 开始；1/4/8 路纯读取分别为 55.65/17.66/9.81 秒（9.20/28.99/52.20 MiB/s），含错峰建连为 58.03/21.34/15.29 秒（8.82/23.99/33.49 MiB/s）。三组各八段 SHA-256 一致，数据未落盘，生产任务未中断；DMIT 仅 1 vCPU，采样期间曾无 CPU 空闲，但未归因到特定进程。未改生产配置。
+
+### Feral 到 DMIT 固定八路
+
+- 用户确定：仅 Feral 到 DMIT 复制，8 路 OpenSSH SFTP，每路最多 64 个未完成读取，块大小 64 KiB。错峰建连，不回退、不自动续传、不打断进行中任务。执行者逐文件更新，隔离验收和生产切换分别为检查点；未经同意不提交。
+- 已写入：`scripts/wdm-dmit-feral-parallel.py`，固定八路与读取上限，局部缓冲后按原顺序输出，核对每路文件大小/修改时间，取消时收合全部连接。
+- 已写入：`server/dmit-feral-sftp.mjs`，用已验明的文件长度拉起本地八路读取器，复用 systemd 凭据和取消信号。
+- 已更新：`server/hk-transfer-worker.test.mjs`，覆盖新读取器参数、越界元数据和子进程失败后的拒绝发布；Node 定向回归 27 项通过。
+- 已写入：`scripts/test-wdm-dmit-feral-parallel.py`，测试 64 请求上限、乱序与短读拼接、八路和顺序尾段，两项通过。
+- 隔离验收完成：DMIT 待发布目录 `/usr/local/lib/wdm-dmit-transfer/.feral-eight.fpEq8V`，三份文件校验和与本地一致。沿用正式沙箱、凭据和 SSH 主机校验；真实 33 字节样本已完整发布并核对内容，匿名 401。对《西柏坡.ts》观察到八个 SSH 直连，64 MiB 前缀 10.19 秒进入暂存，独立 curl 的 SHA-256 与之相同；测试任务已取消、连接及暂存全部清理，未发布测试大文件。
+- 已切换生产：用户要求重启执行端。唯一活动任务《西柏坡.ts》`5d5353dd-4cf3-42b7-a43f-b4adfb6158aa` 已正常取消（2,769,235,968 / 4,276,361,552 字节，未发布，暂存已清理），没有重发。已安装八路读取器并原子替换 DMIT 读取模块，只重启 DMIT worker（PID 48122 → 49033）；两份文件 SHA-256 与隔离验收版一致。DMIT 回环和 Vultr 控制隧道匿名均返回 401，WDM 生产任务流 200，当前无活动复制。回滚备份 `/root/wdm-dmit-feral-eight-rollback.xDzp39`。未提交。

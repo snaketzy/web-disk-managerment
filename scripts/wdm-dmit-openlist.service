@@ -1,0 +1,23 @@
+[Unit]
+Description=Isolated OpenList for WDM DMIT direct transfers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=wdm-dmit-openlist
+Group=wdm-dmit-openlist
+UMask=0077
+StateDirectory=wdm-dmit-openlist
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/wdm-dmit-openlist
+ExecStart=/usr/local/lib/wdm-dmit-transfer/openlist server --data /var/lib/wdm-dmit-openlist
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

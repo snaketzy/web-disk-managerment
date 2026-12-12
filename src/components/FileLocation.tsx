@@ -22,6 +22,7 @@ interface DuplicatePage extends IndexStatus {
 }
 
 type IndexMode = 'leaf' | 'all' | 'duplicates'
+type IndexOperation = { action: 'initialize' | 'update' } | { action: 'update-directory'; path: string }
 class AccessRequired extends Error {}
 
 async function request<T>(path = '', init?: RequestInit): Promise<T> {
@@ -190,14 +191,14 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
     }
   }, [mount, query, page, revision, mode, onLocked])
 
-  async function refresh(action: 'initialize' | 'update') {
+  async function refresh(operation: IndexOperation) {
     setSubmitting(true)
     setWriteError('')
     try {
       const status = await request<IndexStatus>('', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mount, action }),
+        body: JSON.stringify({ mount, ...operation }),
       })
       setResult((previous) => previous && { ...previous, ...status })
       setRevision((current) => current + 1)
@@ -221,7 +222,7 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
           {!mount && <option value="">{mounts ? '没有可用的 123 网盘' : '选择 123 网盘'}</option>}
           {mounts?.map(({ path }) => <option key={path} value={path}>{path.slice(1)}</option>)}
         </select>
-        <button className="ico" disabled={blocked} onClick={() => void refresh(result?.updatedAt ? 'update' : 'initialize')}>更新索引</button>
+        <button className="ico" disabled={blocked} onClick={() => void refresh({ action: result?.updatedAt ? 'update' : 'initialize' })}>更新索引</button>
         <select
           className="storage-select"
           aria-label="索引显示范围"
@@ -262,7 +263,7 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
       </div>
       <div className="filelist">
         {mode !== 'duplicates' && <div className="row row-header">
-          <span>{mode === 'leaf' ? '目录位置' : '文件位置'}</span><span className="col-size">{mode === 'leaf' ? '目录容量' : '容量'}</span><span>修改时间</span>
+          <span>{mode === 'leaf' ? '目录位置' : '文件位置'}</span><span className="col-size">{mode === 'leaf' ? '目录容量' : '容量'}</span><span>修改时间</span><span>操作</span>
         </div>}
         <div className="rows">
           {readError && !pendingQuery ? (
@@ -288,6 +289,11 @@ function LocationPanel({ mount, mounts, onSelect, mountError, onLocked }: {
                   {formatSize(row.size)}
                 </span>
                 <span className="col-time">{formatTime(row.modified)}</span>
+                {row.isDir === 1 && (
+                  <button type="button" className="ico file-location-directory-action" disabled={blocked}
+                    aria-label={`更新此目录：${row.path}`}
+                    onClick={() => void refresh({ action: 'update-directory', path: row.path })}>更新此目录</button>
+                )}
               </div>
             ))
           )}

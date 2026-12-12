@@ -1,0 +1,21 @@
+[Unit]
+Description=WDM DMIT public HTTPS download gateway
+After=network-online.target wdm-dmit-share.service
+Wants=network-online.target wdm-dmit-share.service
+
+[Service]
+DynamicUser=yes
+StateDirectory=wdm-dmit-https
+Environment=XDG_DATA_HOME=/var/lib/wdm-dmit-https
+Environment=XDG_CONFIG_HOME=/var/lib/wdm-dmit-https
+ExecStart=/usr/local/lib/wdm-dmit-share/caddy run --config /etc/wdm-dmit-share.caddy --adapter caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

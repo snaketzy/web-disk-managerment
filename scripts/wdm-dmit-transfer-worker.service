@@ -1,0 +1,33 @@
+[Unit]
+Description=WDM DMIT direct transfer worker
+After=wdm-dmit-openlist.service
+Requires=wdm-dmit-openlist.service
+
+[Service]
+User=wdm-dmit-files
+Group=wdm-dmit-files
+UMask=0027
+EnvironmentFile=/etc/wdm-dmit-transfer.env
+Environment=WDM_DIRECT_TRANSFER_TARGET=/dmit
+Environment=HK_TRANSFER_TARGET_ROOT=/srv/wdm-dmit/files
+Environment=HK_TRANSFER_STAGING_ROOT=/srv/wdm-dmit-transfer-stage
+Environment=HK_TRANSFER_OPENLIST_ORIGIN=http://127.0.0.1:15244
+Environment=HK_TRANSFER_PORT=3071
+Environment=WDM_FERAL_SFTP_ROOT=/media/sdap/jerry/private/transmission/data
+Environment=WDM_FERAL_KNOWN_HOSTS_HOME=/etc/wdm-dmit-feral
+LoadCredential=feral-curl:/etc/wdm-dmit-feral/curl.conf
+ExecStart=/opt/wdm-node-v24.22.1/bin/node /usr/local/lib/wdm-dmit-transfer/hk-transfer-worker.mjs
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv
+PrivateTmp=true
+PrivateDevices=true
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=185.21.217.44/32
+CapabilityBoundingSet=
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

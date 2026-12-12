@@ -7,7 +7,7 @@ import {
   useAdminStoragesQuery,
   useCancelTransferMutation,
   useGetFeralBatchQuery,
-  useGenerateHkShareMutation,
+  useGenerateDmitShareMutation,
   useGetStoragesQuery,
   useLazyGenerateDirectLinkQuery,
   useLazyGetFileQuery,
@@ -17,6 +17,7 @@ import {
   useListFilesQuery,
   useMkdirMutation,
   useNewFileMutation,
+  useRefreshFileListMutation,
   useRemoveMutation,
   useRenameMutation,
   useReuseLocalMutation,
@@ -393,6 +394,8 @@ export default function Panel({ side }: { side: Side }) {
     : null
 
   const listQuery = useListFilesQuery({ path: panel.path || '/' }, { skip: !panel.storage })
+  const [refreshFileList, { isLoading: refreshingFileList }] = useRefreshFileListMutation()
+  const refreshPending = useRef(false)
   const items = useMemo(() => {
     const content = listQuery.data?.data?.content ?? []
     return [...content]
@@ -412,7 +415,7 @@ export default function Panel({ side }: { side: Side }) {
   const [startRemoteReuse] = useStartRemoteReuseMutation()
   const [getReuseJob] = useLazyGetReuseJobQuery()
   const [fetchDirectLink] = useLazyGenerateDirectLinkQuery()
-  const [generateHkShare, { isLoading: sharingHkFile }] = useGenerateHkShareMutation()
+  const [generateDmitShare, { isLoading: sharingDmitFile }] = useGenerateDmitShareMutation()
   const [sftpMd5] = useSftpMd5Mutation()
   const [startRclone] = useStartRcloneTransferMutation()
   const [getRcloneJob] = useLazyGetRcloneJobQuery()
@@ -438,7 +441,7 @@ export default function Panel({ side }: { side: Side }) {
   const [deleteOpen, setDeleteOpen] = useState(false)
   const deletePending = useRef(false)
   const [reuseMdOpen, setReuseMdOpen] = useState(false)
-  const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean; expiresAt?: string } | null>(null)
+  const [linkDialog, setLinkDialog] = useState<{ url: string; copied: boolean; expiresAt?: string; shareTitle?: string } | null>(null)
   const [md5Dialog, setMd5Dialog] = useState<{ name: string; md5: string; copied: boolean; size: number } | null>(null)
   const [batchId, setBatchId] = useState('')
   const [batchOpen, setBatchOpen] = useState(false)
@@ -543,6 +546,7 @@ export default function Panel({ side }: { side: Side }) {
   const selectedFile = selectedNames.length === 1 ? items.find((i) => i.name === selectedNames[0]) : undefined
   const canGenLink = !!selectedFile && !selectedFile.is_dir
   const isHkPanel = panel.path === '/aliyun-hk' || panel.path.startsWith('/aliyun-hk/')
+  const isDmitPanel = panel.path === '/dmit' || panel.path.startsWith('/dmit/')
 
   const copyLink = async (url: string) => {
     try {
@@ -579,16 +583,16 @@ export default function Panel({ side }: { side: Side }) {
     }
   }
 
-  const doGenerateHkShare = async () => {
-    if (!isHkPanel || !selectedFile || selectedFile.is_dir || sharingHkFile) return
+  const doGenerateDmitShare = async () => {
+    if (!isDmitPanel || !selectedFile || selectedFile.is_dir || sharingDmitFile) return
     setError(null)
     try {
-      const res = await generateHkShare(joinPath(panel.path, selectedFile.name)).unwrap()
+      const res = await generateDmitShare(joinPath(panel.path, selectedFile.name)).unwrap()
       if (!res.data?.url || !res.data.expiresAt) {
         setError(res.message || '后端未返回分享链接')
         return
       }
-      setLinkDialog({ ...res.data, copied: false })
+      setLinkDialog({ ...res.data, copied: false, shareTitle: 'DMIT文件公开链接' })
     } catch (e) {
       setError((e as { data?: { message?: string } })?.data?.message || '生成公开链接失败')
     }
@@ -809,14 +813,15 @@ export default function Panel({ side }: { side: Side }) {
     }
     // 源为 SFTP、目标为 S3：自动改走 rclone（在源服务器本机直传）
     const hkTarget = otherPanel.path === '/aliyun-hk' || otherPanel.path.startsWith('/aliyun-hk/')
-    if (!hkTarget && selfDriver === 'SFTP' && otherDriver === 'S3') {
+    const dmitTarget = otherPanel.path === '/dmit' || otherPanel.path.startsWith('/dmit/')
+    if (!hkTarget && !dmitTarget && selfDriver === 'SFTP' && otherDriver === 'S3') {
       await runRcloneTransfer(mode)
       return
     }
     const verb = mode === 'copy' ? '复制' : '移动'
     transferRunning.current = true
     setError(null)
-    setTransferMsg(`${verb}中：${hkTarget ? '正在向香港提交直拉任务' : '正在向 OpenList 提交任务'}…`)
+    setTransferMsg(`${verb}中：${dmitTarget ? '正在向 DMIT 提交直拉任务' : hkTarget ? '正在检查香港直传状态' : '正在向 OpenList 提交任务'}…`)
     try {
       const start = await startTransfer({
         mode,
@@ -833,8 +838,10 @@ export default function Panel({ side }: { side: Side }) {
         setError(`${verb}失败：后端未返回任务号，请先重启后端使新接口生效`)
         return
       }
-      const hk = start.data?.data?.route === 'hk'
-      if (hk) setHkCancelId(jobId)
+      const route = start.data?.data?.route
+      const direct = route === 'hk' || route === 'dmit'
+      const label = route === 'dmit' ? 'DMIT' : '香港'
+      if (direct) setHkCancelId(jobId)
       const startedAt = Date.now()
       let retryStatus = false
       for (;;) {
@@ -842,8 +849,8 @@ export default function Panel({ side }: { side: Side }) {
         const q = await getTransferJob(jobId)
         if (q.error) {
           const message = mutationErrorText(q.error)
-          if (hk && 'status' in q.error && q.error.status !== 404 && q.error.status !== 401) {
-            setTransferMsg(`香港任务暂时无法确认状态：${message}（正在重试，任务号 ${jobId}）`)
+          if (direct && 'status' in q.error && q.error.status !== 404 && q.error.status !== 401) {
+            setTransferMsg(`${label}任务暂时无法确认状态：${message}（正在重试，任务号 ${jobId}）`)
             retryStatus = true
             continue
           }
@@ -855,13 +862,13 @@ export default function Panel({ side }: { side: Side }) {
         if (!job) continue
         if (job.state === 'running') {
           const secs = Math.round((Date.now() - startedAt) / 1000)
-          const bytes = hk && job.processedBytes != null
+          const bytes = direct && job.processedBytes != null
             ? `，${fmtSize(job.processedBytes)}${job.totalBytes ? ` / ${fmtSize(job.totalBytes)}` : ''}` : ''
-          if (hk && job.cancelable === false) setHkCancelId(null)
+          if (direct && job.cancelable === false) setHkCancelId(null)
           setTransferMsg(`${verb}中：${job.message}（已 ${secs}s${bytes}）`)
           continue
         }
-        if (hk && (job.published || job.undeleted?.length)) dispatch(api.util.invalidateTags(['List']))
+        if (direct && (job.published || job.undeleted?.length)) dispatch(api.util.invalidateTags(['List']))
         if (job.state === 'canceled') {
           flashReuse(`已取消${verb}`)
           break
@@ -890,7 +897,7 @@ export default function Panel({ side }: { side: Side }) {
 
   const requestHkCancel = async (jobId: string) => {
     const result = await cancelTransfer(jobId)
-    if ('error' in result) setError(`取消香港任务失败：${mutationErrorText(result.error)}`)
+    if ('error' in result) setError(`取消直传任务失败：${mutationErrorText(result.error)}`)
     else setHkCancelId((current) => current === jobId ? null : current)
   }
 
@@ -1128,9 +1135,31 @@ export default function Panel({ side }: { side: Side }) {
     dispatch(select({ side, names: [item.name], anchor: item.name }))
   }
 
+  const refreshDirectory = async () => {
+    if (!panel.storage || refreshPending.current) return
+    const path = panel.path || '/'
+    if (path !== '/115' && !path.startsWith('/115/')) {
+      void listQuery.refetch()
+      return
+    }
+
+    refreshPending.current = true
+    setError(null)
+    try {
+      const latest = await refreshFileList(path).unwrap()
+      // Do not let an already-running cached read overwrite the fresh listing.
+      await dispatch(api.util.getRunningQueryThunk('listFiles', { path }))
+      dispatch(api.util.updateQueryData('listFiles', { path }, () => latest))
+    } catch (e) {
+      setError(`刷新 115 目录失败：${mutationErrorText(e)}`)
+    } finally {
+      refreshPending.current = false
+    }
+  }
+
   const actionsRef = useRef({
     goUp,
-    refresh: () => listQuery.refetch(),
+    refresh: refreshDirectory,
     doMkdir,
     doNewFile,
     doRename,
@@ -1142,7 +1171,7 @@ export default function Panel({ side }: { side: Side }) {
   })
   actionsRef.current = {
     goUp,
-    refresh: () => listQuery.refetch(),
+    refresh: refreshDirectory,
     doMkdir,
     doNewFile,
     doRename,
@@ -1229,7 +1258,7 @@ export default function Panel({ side }: { side: Side }) {
         <button className="ico" title="上级目录 (Backspace)" disabled={!canGoUp} onClick={goUp}>
           上级
         </button>
-        <button className="ico" title="刷新 (F3)" onClick={() => void listQuery.refetch()}>
+        <button className="ico" title="刷新 (F3)" disabled={!panel.storage || refreshingFileList} onClick={() => void refreshDirectory()}>
           刷新
         </button>
         <button className="ico" title="新建文件夹 (F7)" onClick={() => void doMkdir()}>
@@ -1252,22 +1281,22 @@ export default function Panel({ side }: { side: Side }) {
         >
           秒传文件
         </button>
-        <button
+        {!isHkPanel && <button
           className="ico"
           title={linkTitle || '获取选中文件的 123 直链（需账号已开通直链空间）'}
           disabled={!canGenLink || linkBlocked}
           onClick={() => void doGenerateLink()}
         >
           生成直链
-        </button>
-        {isHkPanel && (
+        </button>}
+        {isDmitPanel && (
           <button
             className="ico"
-            title="选中单个阿里云香港文件，生成 24 小时有效的公开下载链接"
-            disabled={!canGenLink || sharingHkFile}
-            onClick={() => void doGenerateHkShare()}
+            title="选中单个 DMIT 文件，生成 24 小时有效的公开下载链接"
+            disabled={!canGenLink || sharingDmitFile}
+            onClick={() => void doGenerateDmitShare()}
           >
-            {sharingHkFile ? '生成中…' : '生成公开链接'}
+            {sharingDmitFile ? '生成中…' : '生成公开链接'}
           </button>
         )}
         <button
@@ -1419,7 +1448,7 @@ export default function Panel({ side }: { side: Side }) {
       {transferMsg && <div className="panel-busy" role="status">
         {transferMsg}
         {hkCancelId && <button type="button" className="ico" disabled={cancelTransferState.isLoading}
-          onClick={() => void requestHkCancel(hkCancelId)}>取消香港任务</button>}
+          onClick={() => void requestHkCancel(hkCancelId)}>取消直传任务</button>}
       </div>}
       {reuseMsg && <div className="panel-busy">{reuseMsg}</div>}
       {batchId && batchOpen && (
@@ -1469,7 +1498,7 @@ export default function Panel({ side }: { side: Side }) {
       {linkDialog && (
         <div className="modal-overlay" onMouseDown={() => setLinkDialog(null)}>
           <div className="modal modal-wide" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="modal-title">{linkDialog.expiresAt ? '香港文件公开链接' : '文件直链'}</div>
+            <div className="modal-title">{linkDialog.shareTitle ?? '文件直链'}</div>
             <label className="modal-label">
               {linkDialog.copied ? '已复制到剪贴板' : '直链如下（点击「复制」或选中后手动复制）'}
             </label>

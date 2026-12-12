@@ -1,14 +1,16 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
-import { link, lstat, mkdir, mkdtemp, open, rm, rmdir, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, mkdtemp, open, rm, rmdir, statfs, unlink } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { createFeralSftpReader, FeralSftpError, isFeralPath } from './dmit-feral-sftp.mjs'
 
 const TARGET = '/aliyun-hk'
 const HOST = '127.0.0.1'
+const FERAL_TIMEOUT_MS = 6 * 60 * 60_000
 const LIMITS = {
   timeoutMs: 60 * 60_000, retentionMs: 24 * 60 * 60_000,
   jobs: 256, concurrent: 1, depth: 24, entries: 10_000, pages: 1_000,
@@ -48,7 +50,7 @@ function child(parent, name) {
   return result
 }
 
-function parseJob(input, limits) {
+function parseJob(input, limits, targetMount) {
   if (!object(input) || Object.keys(input).some(key => !['id', 'mode', 'src_dir', 'dst_dir', 'names'].includes(key)) ||
       typeof input.id !== 'string' || !ID.test(input.id) || !['copy', 'move'].includes(input.mode)) {
     throw new TransferError('Invalid job')
@@ -56,7 +58,7 @@ function parseJob(input, limits) {
   const { id, mode, src_dir: src, dst_dir: dst, names } = input
   pathParts(src)
   const destination = pathParts(dst).slice(1)
-  if (!below(dst, TARGET) || destination.length > limits.depth) throw new TransferError('Invalid destination')
+  if (!below(dst, targetMount) || destination.length > limits.depth) throw new TransferError('Invalid destination')
   if (mode === 'move' && src === '/') throw new TransferError('Cannot move source roots')
   if (!Array.isArray(names) || !names.length || names.length > limits.entries ||
       new Set(names.map(segment)).size !== names.length) throw new TransferError('Invalid or duplicate names')
@@ -91,7 +93,7 @@ export function createOpenListAdapter({ origin, token, sourceRoots }) {
   if (!Array.isArray(sourceRoots) || !sourceRoots.length) throw new Error('Configure OpenList source roots')
   for (const root of sourceRoots) {
     pathParts(root)
-    if (root === '/' || below(root, TARGET)) throw new Error('Invalid OpenList source root')
+    if (root === '/' || below(root, TARGET) || below(root, '/dmit')) throw new Error('Invalid OpenList source root')
   }
   const roots = [...sourceRoots]
   const allowed = path => {
@@ -377,7 +379,7 @@ function publiclyVisible(job) {
   }
 }
 
-async function transfer(job, adapter, targetRoot, stagingRoot, limits) {
+async function transfer(job, adapter, targetRoot, stagingRoot, limits, reservedBytes) {
   const { spec, controller: { signal } } = job
   const target = join(targetRoot, ...spec.destination)
   let roots
@@ -409,6 +411,12 @@ async function transfer(job, adapter, targetRoot, stagingRoot, limits) {
       const directory = await lstat(`${parent}/.`)
       if ((directory.mode & 0o077) !== 0 || directory.uid !== process.getuid()) {
         throw new TransferError('Staging root must be private to the worker', 500)
+      }
+      if (reservedBytes > 0n) {
+        const { bavail, bsize } = await statfs(`${parent}/.`, { bigint: true })
+        if (BigInt(bytes) + reservedBytes > bavail * bsize) {
+          throw new TransferError('Not enough free staging space', 507, 'insufficient_space')
+        }
       }
       const created = await mkdtemp(`${parent}/job-`)
       stage = join(stagingRoot, created.split('/').at(-1))
@@ -445,7 +453,7 @@ async function transfer(job, adapter, targetRoot, stagingRoot, limits) {
     job.message = job.cancelRequested ? 'Transfer canceled'
       : removeFailed ? 'Destination published; some sources were not confirmed removed'
       : signal.aborted ? 'Transfer deadline exceeded'
-      : error instanceof TransferError ? error.message : 'Transfer failed'
+      : error instanceof TransferError || error instanceof FeralSftpError ? error.message : 'Transfer failed'
   } finally {
     job.committed = true
     if (stage) {
@@ -459,8 +467,12 @@ async function transfer(job, adapter, targetRoot, stagingRoot, limits) {
   }
 }
 
-export function createHkTransferWorker({ token, targetRoot, stagingRoot, adapter, limits: overrides = {} }) {
+export function createHkTransferWorker({
+  token, targetRoot, stagingRoot, adapter, targetMount = TARGET, limits: overrides = {}, feralReader,
+}) {
   if (!validToken(token) || !adapter || !['stat', 'list', 'open'].every(key => typeof adapter[key] === 'function') ||
+      ![TARGET, '/dmit'].includes(targetMount) ||
+      (feralReader !== undefined && (targetMount !== '/dmit' || typeof feralReader !== 'function')) ||
       ![targetRoot, stagingRoot].every(path => typeof path === 'string' && isAbsolute(path) && resolve(path) === path)) {
     throw new Error('Invalid worker configuration')
   }
@@ -474,7 +486,7 @@ export function createHkTransferWorker({ token, targetRoot, stagingRoot, adapter
   const expected = createHash('sha256').update(`Bearer ${token}`).digest()
   let active = 0
   function submit(input) {
-    const spec = parseJob(input, limits)
+    const spec = parseJob(input, limits, targetMount)
     for (const [id, job] of jobs) {
       if (job.finishedAt && Date.now() - job.finishedAt >= limits.retentionMs) jobs.delete(id)
     }
@@ -491,9 +503,20 @@ export function createHkTransferWorker({ token, targetRoot, stagingRoot, adapter
     }
     jobs.set(job.id, job)
     active++
-    const timer = setTimeout(() => job.controller.abort(), limits.timeoutMs)
+    const nativeFeral = feralReader && spec.mode === 'copy' &&
+      (isFeralPath(spec.src) || (spec.src === '/' && spec.names.includes('feral')))
+    const sourceAdapter = nativeFeral ? { ...adapter, async open(path, options) {
+      if (!isFeralPath(path)) return adapter.open(path, options)
+      try {
+        return await feralReader(path, options)
+      } catch {
+        throw new TransferError('Native Feral SFTP could not open the file', 502)
+      }
+    } } : adapter
+    const timer = setTimeout(() => job.controller.abort(), nativeFeral ? FERAL_TIMEOUT_MS : limits.timeoutMs)
     timer.unref()
-    void transfer(job, adapter, targetRoot, stagingRoot, limits).finally(() => {
+    const reservedBytes = targetMount === '/dmit' ? 1024n ** 3n : 0n
+    void transfer(job, sourceAdapter, targetRoot, stagingRoot, limits, reservedBytes).finally(() => {
       clearTimeout(timer)
       job.finishedAt = Date.now()
       active--
@@ -544,8 +567,14 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const env = process.env
   const worker = createHkTransferWorker({
     token: env.HK_TRANSFER_TOKEN,
+    targetMount: env.WDM_DIRECT_TRANSFER_TARGET,
     targetRoot: env.HK_TRANSFER_TARGET_ROOT,
     stagingRoot: env.HK_TRANSFER_STAGING_ROOT,
+    feralReader: env.WDM_FERAL_SFTP_ROOT === undefined ? undefined : createFeralSftpReader({
+      root: env.WDM_FERAL_SFTP_ROOT,
+      credentialsDirectory: env.CREDENTIALS_DIRECTORY,
+      knownHostsHome: env.WDM_FERAL_KNOWN_HOSTS_HOME,
+    }),
     adapter: createOpenListAdapter({
       origin: env.HK_TRANSFER_OPENLIST_ORIGIN,
       token: env.HK_TRANSFER_OPENLIST_TOKEN,

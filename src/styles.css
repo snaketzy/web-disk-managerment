@@ -338,7 +338,11 @@ body {
 }
 
 .file-location .row {
-  grid-template-columns: minmax(0, 1fr) 72px minmax(94px, 145px);
+  grid-template-columns: minmax(0, 1fr) 72px minmax(94px, 145px) 84px;
+}
+
+.file-location-directory-action {
+  white-space: nowrap;
 }
 
 .file-location .col-time {

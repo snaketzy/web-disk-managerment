@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
@@ -8,6 +9,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
+import { createFeralSftpReader } from './dmit-feral-sftp.mjs'
 import { createHkTransferWorker, createOpenListAdapter } from './hk-transfer-worker.mjs'
 
 const TOKEN = 'test-worker-token'
@@ -61,14 +63,14 @@ function closeAfter(t, server) {
   })
 }
 
-async function fixture(t, adapter, limits) {
+async function fixture(t, adapter, limits, targetMount, feralReader) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'hk-worker-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const target = join(root, 'target')
   const stage = join(root, 'stage')
   await mkdir(target)
   await mkdir(stage, { mode: 0o700 })
-  const worker = createHkTransferWorker({ token: TOKEN, targetRoot: target, stagingRoot: stage, adapter, limits })
+  const worker = createHkTransferWorker({ token: TOKEN, targetRoot: target, stagingRoot: stage, adapter, limits, targetMount, feralReader })
   await once(worker.listen(0), 'listening')
   closeAfter(t, worker.server)
   assert.equal(worker.server.address().address, '127.0.0.1')
@@ -93,6 +95,69 @@ async function fixture(t, adapter, limits) {
   }
   return { root, target, stage, request, finished }
 }
+
+test('DMIT worker publishes only under the DMIT mount', async t => {
+  const { adapter } = synthetic({ '/drive/a': file('alpha') })
+  const { request, finished, target } = await fixture(t, adapter, undefined, '/dmit')
+  assert.equal((await request('/jobs', job())).status, 400)
+  assert.equal((await request('/jobs', job({ dst_dir: '/dmit-backup' }))).status, 400)
+  assert.equal((await request('/jobs', job({ dst_dir: '/dmit' }))).code, 200)
+  assert.equal((await finished()).state, 'done')
+  assert.equal(await readFile(join(target, 'a'), 'utf8'), 'alpha')
+})
+
+test('DMIT uses native SFTP only for Feral copy data and never falls back on native failure', async t => {
+  const { adapter, calls } = synthetic({
+    '/feral/a': file('alpha'),
+    '/feral/b': file('beta'),
+    '/feral-old/c': file('gamma'),
+  })
+  const reads = []
+  const native = (path, { signal }) => {
+    assert.ok(signal instanceof AbortSignal)
+    reads.push(path)
+    if (path.endsWith('/b')) throw new Error('private diagnostic')
+    return Readable.from([Buffer.from('alpha')])
+  }
+  const { request, finished, target } = await fixture(t, adapter, undefined, '/dmit', native)
+  const copy = (id, src_dir, name) => request('/jobs', job({ id, src_dir, dst_dir: '/dmit', names: [name] }))
+  assert.equal((await copy('native', '/feral', 'a')).code, 200)
+  assert.equal((await finished('native')).state, 'done')
+  assert.equal(await readFile(join(target, 'a'), 'utf8'), 'alpha')
+  assert.equal((await copy('failed', '/feral', 'b')).code, 200)
+  assert.match((await finished('failed')).message, /Native Feral SFTP/)
+  await assert.rejects(lstat(join(target, 'b')), { code: 'ENOENT' })
+  assert.equal((await copy('other', '/feral-old', 'c')).code, 200)
+  assert.equal((await finished('other')).state, 'done')
+  assert.deepEqual(reads, ['/feral/a', '/feral/b'])
+  assert.deepEqual(calls.opens, ['/feral-old/c'])
+})
+
+test('native Feral reader constrains the endpoint and rejects a failing subprocess after its output', async () => {
+  const signal = new AbortController().signal
+  const entry = { size: 4 }
+  const open = createFeralSftpReader({
+    root: '/source/data', credentialsDirectory: '/run/credentials', knownHostsHome: '/etc/host-pins',
+    run(binary, args, options) {
+      assert.equal(binary, '/usr/bin/python3')
+      assert.ok(args[0].endsWith('/wdm-dmit-feral-parallel.py'))
+      assert.deepEqual(args.slice(1), [
+        '/etc/host-pins/.ssh/known_hosts', '/run/credentials/feral-curl', '/source/data/a #.txt', '4',
+      ])
+      assert.equal(options.signal, signal)
+      return spawn(process.execPath, ['-e', 'process.stdout.write("test", () => process.exit(2))'], options)
+    },
+  })
+  for (const path of ['/feral', '/feral/../a', '/feral-old/a']) {
+    assert.throws(() => open(path, { signal, entry }), /Invalid Feral source path/)
+  }
+  assert.throws(() => open('/feral/a', { signal, entry: { size: -1 } }), /Invalid Feral source size/)
+  const chunks = []
+  await assert.rejects(async () => {
+    for await (const chunk of open('/feral/a #.txt', { signal, entry })) chunks.push(chunk)
+  }, /Native Feral SFTP read failed/)
+  assert.equal(Buffer.concat(chunks).toString(), 'test')
+})
 
 test('copies a paginated directory and empty directory without deleting anything', async t => {
   const { adapter, calls } = synthetic({

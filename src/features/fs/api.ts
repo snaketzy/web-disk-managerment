@@ -220,6 +220,13 @@ export const api = createApi({
       }),
       providesTags: ['List'],
     }),
+    refreshFileList: builder.mutation<FsListResponse, string>({
+      query: (path) => ({
+        url: 'fs/list',
+        params: { path, refresh: 1 },
+        validateStatus: (response, body) => response.ok && body?.code === 200,
+      }),
+    }),
     getFile: builder.query<FsGetResponse, string>({
       query: (path) => ({ url: 'fs/get', params: { path } }),
     }),
@@ -238,13 +245,27 @@ export const api = createApi({
     // 移动/复制改为后端异步任务：立即返回 jobId，实际调用在后台跑（避免长请求被中间层掐断），
     // 前端轮询 getTransferJob 拿状态。
     startTransfer: builder.mutation<
-      { code: number; message: string; data?: { jobId: string; route?: 'hk' } },
+      { code: number; message: string; data?: { jobId: string; route?: FsTransferJob['route'] } },
       { mode: 'copy' | 'move'; src_dir: string; dst_dir: string; names: string[] }
     >({
       query: (body) => ({ url: 'fs/transfer', method: 'POST', body }),
     }),
     getTransferJob: builder.query<{ code: number; message: string; data?: FsTransferJob }, string>({
       query: (id) => `fs/transfer/${id}`,
+    }),
+    transferTasks: builder.query<{ data: ({
+      id: string
+      name: string
+      state: 'running' | 'done' | 'error' | 'canceled'
+      message: string
+      processedBytes?: number
+      totalBytes?: number | null
+      statusUnavailable: boolean
+    } & (
+      { source?: undefined; mode: TaskKind; startedAt: number } |
+      { source: 'dmit'; sampledAt: number; retrying: boolean; mode?: TaskKind; resuming?: boolean }
+    ))[] }, void>({
+      query: () => 'fs/transfer/task-feed',
     }),
     cancelTransfer: builder.mutation<{ code: number; message: string; data?: FsTransferJob }, string>({
       query: (id) => ({ url: `fs/transfer/${id}/cancel`, method: 'POST' }),
@@ -330,8 +351,8 @@ export const api = createApi({
       query: (path) => ({ url: 'pan123/direct-link', params: { path } }),
     }),
 
-    generateHkShare: builder.mutation<DirectLinkResponse & { data?: { url: string; expiresAt: string } }, string>({
-      query: (path) => ({ url: 'fs/hk-share', method: 'POST', body: { path } }),
+    generateDmitShare: builder.mutation<DirectLinkResponse & { data?: { url: string; expiresAt: string } }, string>({
+      query: (path) => ({ url: 'fs/dmit-share', method: 'POST', body: { path } }),
     }),
 
     // ---- SFTP 挂载：SSH 到源服务器跑 md5sum ----
@@ -551,6 +572,7 @@ export const {
   useGetConfigQuery,
   useGetStoragesQuery,
   useListFilesQuery,
+  useRefreshFileListMutation,
   useGetFileQuery,
   useLazyGetFileQuery,
   useMkdirMutation,
@@ -558,6 +580,7 @@ export const {
   useRemoveMutation,
   useStartTransferMutation,
   useLazyGetTransferJobQuery,
+  useTransferTasksQuery,
   useCancelTransferMutation,
   useNewFileMutation,
   usePutFileMutation,
@@ -575,7 +598,7 @@ export const {
   useGetReuseJobQuery,
   useLazyGetReuseJobQuery,
   useLazyGenerateDirectLinkQuery,
-  useGenerateHkShareMutation,
+  useGenerateDmitShareMutation,
   useSftpMd5Mutation,
   useStartFeralBatchMutation,
   useGetFeralBatchQuery,
